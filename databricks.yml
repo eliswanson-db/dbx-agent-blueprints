@@ -11,4 +11,4 @@ targets:
     mode: development
     default: true
     workspace:
-      host: <host_url_here>
+      host: https://e2-demo-field-eng.cloud.databricks.com/
