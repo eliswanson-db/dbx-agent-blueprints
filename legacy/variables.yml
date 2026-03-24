@@ -1,0 +1,16 @@
+variables:
+  catalog:
+    description: Unity Catalog name
+    default: dbxmetagen
+
+  schema:
+    description: Schema name within Unity Catalog
+    default: default
+
+  cluster_node_type:
+    description: Node type for job clusters
+    default: i3.xlarge
+
+  sql_warehouse_id:
+    description: SQL Warehouse ID for Genie queries
+    default: "9f4807aa9999e7f4"

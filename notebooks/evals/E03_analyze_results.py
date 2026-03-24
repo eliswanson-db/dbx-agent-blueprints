@@ -1,0 +1,249 @@
+# Databricks notebook source
+# MAGIC %md
+# MAGIC # E-03: Benchmark Results Analysis
+# MAGIC
+# MAGIC Reads **`benchmark_results`** (produced by E-02) and produces **comparative analysis**: rankings by **quality tier**, **Pareto frontier** plots (latency vs. correctness), and **cost-efficiency** views (score per dollar or per 1k tokens when cost columns exist). Outputs support slide-ready charts and CSV exports.
+# MAGIC
+# MAGIC **Teaching Point:** **Leaderboards lie without tradeoffs.** A single "best accuracy" row hides p95 latency and failure rates. Pareto and dominance analysis make **architecture choices** defensible to engineering and product.
+# MAGIC
+# MAGIC **Eval Focus:** Dominance relations, sensitivity to outlier examples, and cohort breakdowns (e.g. hybrid vs. SQL-only questions).
+
+# COMMAND ----------
+
+# MAGIC %pip install -U -qqqq mlflow databricks-sdk matplotlib
+# MAGIC dbutils.library.restartPython()
+
+# COMMAND ----------
+
+dbutils.widgets.text("catalog", "agentbench", "Catalog")
+dbutils.widgets.text("schema", "clinical_trials", "Schema")
+
+catalog = dbutils.widgets.get("catalog")
+schema = dbutils.widgets.get("schema")
+
+BENCHMARK_TABLE = f"{catalog}.evals.benchmark_results"
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Part 1: Conceptual Framing
+# MAGIC
+# MAGIC **Queries.** Aggregate per `approach_name`: mean/median `Correctness` (or primary scorer), p95 `latency_ms`, fraction `error IS NOT NULL`, optional `total_tokens` sum. **Tiers** -- bin approaches into "fast / balanced / max quality" using thresholds on score and latency. **Pareto** -- scatter with non-dominated points highlighted (maximize score, minimize latency).
+# MAGIC
+# MAGIC **Cost efficiency** -- if E-02 logged `estimated_cost_usd` or tokens, plot score per unit cost; else document required schema addition.
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Part 2: Analysis Implementation
+
+# COMMAND ----------
+
+import pandas as pd
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+
+df_spark = spark.table(BENCHMARK_TABLE)
+df = df_spark.toPandas()
+
+print(f"Loaded {len(df)} rows from {BENCHMARK_TABLE}")
+print(f"Approaches: {sorted(df['approach'].unique())}")
+print(f"Scorers: {sorted(df['scorer'].unique())}")
+print(f"Tiers: {sorted(df['tier'].unique())}")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### Chart 1: Ranked bar chart -- mean Correctness by approach
+
+# COMMAND ----------
+
+correctness_mask = df["scorer"].str.contains("Correctness", case=False, na=False)
+if correctness_mask.any():
+    correctness_df = df[correctness_mask].groupby("approach")["score"].mean().sort_values(ascending=True)
+    fig, ax = plt.subplots(figsize=(10, 6))
+    correctness_df.plot(kind="barh", ax=ax)
+    ax.set_xlabel("Mean Correctness Score")
+    ax.set_title("AgentBench: Mean Correctness by Approach")
+    ax.set_xlim(0, max(correctness_df.max() * 1.1, 1.0))
+    for i, v in enumerate(correctness_df.values):
+        ax.text(v + 0.01, i, f"{v:.3f}", va="center", fontsize=9)
+    plt.tight_layout()
+    display(fig)
+    plt.close(fig)
+else:
+    print("No Correctness scorer results found. Run E-02 first.")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### Chart 2: Scorer heatmap -- approach x scorer
+
+# COMMAND ----------
+
+pivot = df[df["scorer"] != "error"].pivot_table(
+    index="approach", columns="scorer", values="score", aggfunc="mean"
+).fillna(0)
+
+if not pivot.empty:
+    fig, ax = plt.subplots(figsize=(max(12, len(pivot.columns) * 1.2), max(6, len(pivot) * 0.5)))
+    im = ax.imshow(pivot.values, aspect="auto", cmap="RdYlGn", vmin=0, vmax=5)
+    ax.set_xticks(range(len(pivot.columns)))
+    ax.set_xticklabels(pivot.columns, rotation=45, ha="right", fontsize=8)
+    ax.set_yticks(range(len(pivot.index)))
+    ax.set_yticklabels(pivot.index, fontsize=9)
+    for i in range(len(pivot.index)):
+        for j in range(len(pivot.columns)):
+            ax.text(j, i, f"{pivot.values[i, j]:.2f}", ha="center", va="center", fontsize=7)
+    plt.colorbar(im, ax=ax, label="Score")
+    ax.set_title("AgentBench: Scorer Heatmap (Approach x Scorer)")
+    plt.tight_layout()
+    display(fig)
+    plt.close(fig)
+else:
+    print("No data for heatmap.")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### Chart 3: Pareto scatter -- mean score vs. error rate
+
+# COMMAND ----------
+
+approach_stats = df.groupby("approach").agg(
+    mean_score=("score", "mean"),
+    error_count=("scorer", lambda x: (x == "error").sum()),
+    total_rows=("scorer", "count"),
+).reset_index()
+approach_stats["error_rate"] = approach_stats["error_count"] / approach_stats["total_rows"]
+
+def is_pareto_optimal(scores, errors):
+    """Return mask of Pareto-optimal points (maximize score, minimize error_rate)."""
+    n = len(scores)
+    optimal = np.ones(n, dtype=bool)
+    for i in range(n):
+        for j in range(n):
+            if i == j:
+                continue
+            if scores[j] >= scores[i] and errors[j] <= errors[i] and (scores[j] > scores[i] or errors[j] < errors[i]):
+                optimal[i] = False
+                break
+    return optimal
+
+if len(approach_stats) > 1:
+    pareto_mask = is_pareto_optimal(
+        approach_stats["mean_score"].values, approach_stats["error_rate"].values
+    )
+    fig, ax = plt.subplots(figsize=(10, 7))
+    non_pareto = approach_stats[~pareto_mask]
+    pareto = approach_stats[pareto_mask]
+    ax.scatter(non_pareto["error_rate"], non_pareto["mean_score"], alpha=0.4, s=80, label="Dominated")
+    ax.scatter(pareto["error_rate"], pareto["mean_score"], s=120, marker="*", label="Pareto-optimal")
+    for _, row in approach_stats.iterrows():
+        ax.annotate(row["approach"], (row["error_rate"], row["mean_score"]),
+                     textcoords="offset points", xytext=(5, 5), fontsize=8)
+    ax.set_xlabel("Error Rate (lower is better)")
+    ax.set_ylabel("Mean Score (higher is better)")
+    ax.set_title("AgentBench: Pareto Frontier (Score vs. Error Rate)")
+    ax.legend()
+    plt.tight_layout()
+    display(fig)
+    plt.close(fig)
+else:
+    print("Need results from multiple approaches to plot Pareto frontier.")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### What to notice
+# MAGIC
+# MAGIC Expert insight: **Non-stationary benchmarks.** If `benchmark_results` mixes runs from different dataset versions, Pareto points are **incomparable**. Always filter `WHERE dataset_version = ?` and annotate plots. Similarly, **latency** without **concurrency level** is meaningless -- document whether runs were sequential.
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Part 3: Failure Mode Demo
+# MAGIC
+# MAGIC **Scenario: Simpson's paradox.** Overall leaderboard ranks approach A above B, but on the **hybrid** subset B wins. Demo an aggregate chart that hides the reversal, then a **cohort-split** table that exposes it -- arguing for stratified deployment or router improvements.
+
+# COMMAND ----------
+
+synth = pd.DataFrame([
+    {"approach": "Router_A", "tier": "L1", "scorer": "Correctness", "score": 4.2},
+    {"approach": "Router_A", "tier": "L2", "scorer": "Correctness", "score": 3.8},
+    {"approach": "Router_A", "tier": "L3", "scorer": "Correctness", "score": 3.5},
+    {"approach": "Router_A", "tier": "L4", "scorer": "Correctness", "score": 2.1},
+    {"approach": "MAS_B",    "tier": "L1", "scorer": "Correctness", "score": 3.0},
+    {"approach": "MAS_B",    "tier": "L2", "scorer": "Correctness", "score": 3.2},
+    {"approach": "MAS_B",    "tier": "L3", "scorer": "Correctness", "score": 3.8},
+    {"approach": "MAS_B",    "tier": "L4", "scorer": "Correctness", "score": 4.5},
+])
+
+overall = synth.groupby("approach")["score"].mean()
+by_tier = synth.pivot_table(index="approach", columns="tier", values="score")
+
+fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+
+overall.sort_values().plot(kind="barh", ax=axes[0], title="Overall Mean (Simpson's Trap)")
+axes[0].set_xlabel("Mean Correctness")
+for i, v in enumerate(overall.sort_values().values):
+    axes[0].text(v + 0.02, i, f"{v:.2f}", va="center")
+
+by_tier.T.plot(kind="bar", ax=axes[1], title="By Tier (Paradox Revealed)")
+axes[1].set_xlabel("Tier")
+axes[1].set_ylabel("Correctness")
+axes[1].legend(title="Approach")
+
+plt.tight_layout()
+display(fig)
+plt.close(fig)
+
+print("Simpson's paradox: Router_A wins overall but MAS_B dominates on L4 (hybrid multi-hop).")
+print("The aggregate hides that Router_A's advantage comes from easy L1/L2 questions.")
+print("Takeaway: always stratify by tier before choosing an architecture.")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Part 4: Validation and Export
+# MAGIC
+# MAGIC Run consistency checks, export a summary JSON artifact to MLflow, and print pass/fail.
+
+# COMMAND ----------
+
+import json
+import mlflow
+
+row_count = len(df)
+null_rates = df.isnull().mean().to_dict()
+unique_approaches = sorted(df["approach"].unique().tolist())
+unique_scorers = sorted(df["scorer"].unique().tolist())
+dup_count = df.duplicated(subset=["approach", "tier", "scorer", "run_id"]).sum()
+
+checks = {
+    "row_count": row_count,
+    "row_count_ok": row_count > 0,
+    "null_rate_score": null_rates.get("score", 0),
+    "null_rate_ok": null_rates.get("score", 0) < 0.05,
+    "duplicate_rows": int(dup_count),
+    "duplicates_ok": dup_count == 0,
+    "unique_approaches": unique_approaches,
+    "unique_scorers": unique_scorers,
+}
+
+all_ok = all(checks.get(k, False) for k in ["row_count_ok", "null_rate_ok", "duplicates_ok"])
+checks["all_checks_passed"] = all_ok
+
+summary_json = json.dumps(checks, indent=2, default=str)
+print(summary_json)
+
+mlflow.set_experiment("/Shared/agentbench/E03_analysis")
+with mlflow.start_run(run_name="E03_validation"):
+    mlflow.log_text(summary_json, "benchmark_validation_summary.json")
+    mlflow.log_param("row_count", row_count)
+    mlflow.log_param("num_approaches", len(unique_approaches))
+    mlflow.log_param("all_checks_passed", all_ok)
+
+print(f"\nValidation: {'PASSED' if all_ok else 'FAILED'}")

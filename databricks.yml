@@ -1,10 +1,15 @@
-# Databricks Asset Bundle for Life Sciences Orchestrator-Synthesizer Agent
 bundle:
-  name: lifesciences_orchestrator_agent
+  name: agentbench
 
 include:
-  - resources/jobs.yml
   - resources/variables.yml
+  - resources/jobs.yml
+  - resources/apps.yml
+
+sync:
+  include:
+    - backend/**
+    - frontend/dist/**
 
 targets:
   dev:
@@ -12,3 +17,11 @@ targets:
     default: true
     workspace:
       host: https://e2-demo-field-eng.cloud.databricks.com/
+
+  prod:
+    mode: production
+    workspace:
+      host: https://e2-demo-field-eng.cloud.databricks.com/
+    variables:
+      catalog: agentbench_prod
+      schema: clinical_trials

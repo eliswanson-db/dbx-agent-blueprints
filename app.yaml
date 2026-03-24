@@ -1,0 +1,31 @@
+command:
+  - uvicorn
+  - backend.main:app
+  - --host
+  - "0.0.0.0"
+  - --port
+  - "8080"
+
+env:
+  - name: CATALOG
+    value: ${var.catalog}
+  - name: SCHEMA
+    value: ${var.schema}
+  - name: SQL_WAREHOUSE_ID
+    valueFrom: sql_warehouse
+  - name: MLFLOW_EXPERIMENT
+    value: /Shared/agentbench/traces
+  - name: VECTOR_SEARCH_ENDPOINT
+    value: ${var.vector_search_endpoint}
+  - name: MODEL_SERVING_ENDPOINT
+    valueFrom: serving_endpoint
+
+resources:
+  - name: sql_warehouse
+    sql_warehouse:
+      id: ${var.sql_warehouse_id}
+      permission: CAN_USE
+  - name: serving_endpoint
+    serving_endpoint:
+      name: ${var.model_serving_endpoint}
+      permission: CAN_QUERY

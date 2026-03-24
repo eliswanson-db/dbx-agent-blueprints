@@ -1,16 +1,24 @@
 variables:
   catalog:
-    description: Unity Catalog name
-    default: dbxmetagen
+    description: Unity Catalog name for AgentBench
+    default: agentbench
 
   schema:
-    description: Schema name within Unity Catalog
-    default: default
+    description: Primary schema for clinical trial tables
+    default: clinical_trials
+
+  sql_warehouse_id:
+    description: SQL Warehouse ID for queries and Genie
+    default: "9f4807aa9999e7f4"
+
+  vector_search_endpoint:
+    description: Vector Search endpoint name
+    default: agentbench_vs_endpoint
+
+  model_serving_endpoint:
+    description: Foundation model serving endpoint
+    default: databricks-claude-sonnet-4-5
 
   cluster_node_type:
     description: Node type for job clusters
     default: i3.xlarge
-
-  sql_warehouse_id:
-    description: SQL Warehouse ID for Genie queries
-    default: "9f4807aa9999e7f4"

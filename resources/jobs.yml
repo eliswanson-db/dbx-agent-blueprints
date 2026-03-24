@@ -1,391 +1,88 @@
 resources:
   jobs:
-    lifesciences_setup_job:
-      name: "[${bundle.target}] Life Sciences - Setup Tables and Vector Search"
-
+    agentbench_setup:
+      name: "[${bundle.target}] AgentBench - Data Foundation Setup"
       tasks:
-        - task_key: setup_infrastructure
+        - task_key: data_generation
           notebook_task:
-            notebook_path: ../01_setup_tables_and_vector_search.py
+            notebook_path: ../notebooks/00_setup/00_data_generation.py
             base_parameters:
               catalog: ${var.catalog}
               schema: ${var.schema}
-
           new_cluster:
             spark_version: 16.4.x-scala2.12
             node_type_id: ${var.cluster_node_type}
             num_workers: 2
             data_security_mode: SINGLE_USER
-            custom_tags:
-              Project: LifeSciencesAgent
-              Component: Infrastructure
 
-          timeout_seconds: 3600
-          max_retries: 1
-
-      email_notifications:
-        on_failure:
-          - ${workspace.current_user.userName}
-
-      tags:
-        environment: ${bundle.target}
-        project: lifesciences_agent
-        component: setup
-
-    simple_rag_agent_deployment_job:
-      name: "[${bundle.target}] Life Sciences - Deploy Simple RAG Agent"
-
-      tasks:
-        - task_key: deploy_agent
-          notebook_task:
-            notebook_path: ../02a_simple_rag.py
-            base_parameters:
-              catalog: ${var.catalog}
-              schema: ${var.schema}
-
-          new_cluster:
-            spark_version: 16.4.x-scala2.12
-            node_type_id: ${var.cluster_node_type}
-            num_workers: 2
-            data_security_mode: SINGLE_USER
-            custom_tags:
-              Project: LifeSciencesAgent
-              Component: AgentDeployment
-
-          libraries:
-            - pypi:
-                package: langgraph
-            - pypi:
-                package: databricks-agents
-            - pypi:
-                package: databricks-langchain
-            - pypi:
-                package: databricks-vectorsearch
-            - pypi:
-                package: mlflow-skinny[databricks]
-
-          timeout_seconds: 3600
-          max_retries: 1
-
-      email_notifications:
-        on_failure:
-          - ${workspace.current_user.userName}
-        on_success:
-          - ${workspace.current_user.userName}
-
-      tags:
-        environment: ${bundle.target}
-        project: lifesciences_agent
-        component: deployment
-
-    parallel_rag_agent_deployment_job:
-      name: "[${bundle.target}] Life Sciences - Deploy Parallel RAG Agent"
-
-      tasks:
-        - task_key: deploy_agent
-          notebook_task:
-            notebook_path: ../02b_parallel_rag.py
-            base_parameters:
-              catalog: ${var.catalog}
-              schema: ${var.schema}
-
-          new_cluster:
-            spark_version: 16.4.x-scala2.12
-            node_type_id: ${var.cluster_node_type}
-            num_workers: 2
-            data_security_mode: SINGLE_USER
-            custom_tags:
-              Project: LifeSciencesAgent
-              Component: AgentDeployment
-
-          libraries:
-            - pypi:
-                package: langgraph
-            - pypi:
-                package: databricks-agents
-            - pypi:
-                package: databricks-langchain
-            - pypi:
-                package: databricks-vectorsearch
-            - pypi:
-                package: mlflow-skinny[databricks]
-
-          timeout_seconds: 3600
-          max_retries: 1
-
-      email_notifications:
-        on_failure:
-          - ${workspace.current_user.userName}
-        on_success:
-          - ${workspace.current_user.userName}
-
-      tags:
-        environment: ${bundle.target}
-        project: lifesciences_agent
-        component: deployment
-
-    context_for_genie_agent_deployment_job:
-      name: "[${bundle.target}] Life Sciences - Deploy Context for Genie Agent"
-
-      tasks:
-        - task_key: deploy_agent
-          notebook_task:
-            notebook_path: ../03_context_for_genie.py
-            base_parameters:
-              catalog: ${var.catalog}
-              schema: ${var.schema}
-              sql_warehouse_id: ${var.sql_warehouse_id}
-
-          new_cluster:
-            spark_version: 16.4.x-scala2.12
-            node_type_id: ${var.cluster_node_type}
-            num_workers: 2
-            data_security_mode: SINGLE_USER
-            custom_tags:
-              Project: LifeSciencesAgent
-              Component: AgentDeployment
-
-          libraries:
-            - pypi:
-                package: langgraph
-            - pypi:
-                package: databricks-agents
-            - pypi:
-                package: databricks-langchain
-            - pypi:
-                package: databricks-vectorsearch
-            - pypi:
-                package: mlflow-skinny[databricks]
-
-          timeout_seconds: 3600
-          max_retries: 1
-
-      email_notifications:
-        on_failure:
-          - ${workspace.current_user.userName}
-        on_success:
-          - ${workspace.current_user.userName}
-
-      tags:
-        environment: ${bundle.target}
-        project: lifesciences_agent
-        component: deployment
-
-    lifesciences_parallel_rag_workflow:
-      name: "[${bundle.target}] Life Sciences - Parallel RAG Agent Workflow"
-
-      tasks:
-        - task_key: build_and_log_model
-          notebook_task:
-            notebook_path: ../02b_parallel_rag.py
-            base_parameters:
-              catalog: ${var.catalog}
-              schema: ${var.schema}
-
-          new_cluster:
-            spark_version: 16.4.x-scala2.12
-            node_type_id: ${var.cluster_node_type}
-            num_workers: 2
-            data_security_mode: SINGLE_USER
-            custom_tags:
-              Project: LifeSciencesAgent
-              Component: ModelBuild
-
-          libraries:
-            - pypi:
-                package: langgraph
-            - pypi:
-                package: databricks-agents
-            - pypi:
-                package: databricks-langchain
-            - pypi:
-                package: databricks-vectorsearch
-            - pypi:
-                package: mlflow-skinny[databricks]
-
-          timeout_seconds: 3600
-          max_retries: 1
-
-        - task_key: evaluate_and_promote
+        - task_key: vector_indexes
           depends_on:
-            - task_key: build_and_log_model
-
+            - task_key: data_generation
           notebook_task:
-            notebook_path: ../04_evaluate_and_promote.py
+            notebook_path: ../notebooks/00_setup/01_vector_indexes.py
             base_parameters:
-              model_name: ${var.catalog}.${var.schema}.lifesciences_orchestrator_agent
               catalog: ${var.catalog}
               schema: ${var.schema}
-              promotion_threshold: "0.7"
-              evaluation_metric: relevance
-
           new_cluster:
             spark_version: 16.4.x-scala2.12
             node_type_id: ${var.cluster_node_type}
-            num_workers: 2
+            num_workers: 1
             data_security_mode: SINGLE_USER
-            custom_tags:
-              Project: LifeSciencesAgent
-              Component: ModelEvaluation
 
-          libraries:
-            - pypi:
-                package: mlflow-skinny[databricks]
-
-          timeout_seconds: 3600
-          max_retries: 1
-
-        - task_key: deploy_model
+        - task_key: uc_functions
           depends_on:
-            - task_key: evaluate_and_promote
-
+            - task_key: data_generation
           notebook_task:
-            notebook_path: ../05_deploy_agent.py
+            notebook_path: ../notebooks/00_setup/03_uc_functions.py
             base_parameters:
-              model_name: ${var.catalog}.${var.schema}.lifesciences_orchestrator_agent
               catalog: ${var.catalog}
               schema: ${var.schema}
-              model_alias: champion
-              endpoint_name: ""
-
           new_cluster:
             spark_version: 16.4.x-scala2.12
             node_type_id: ${var.cluster_node_type}
-            num_workers: 2
+            num_workers: 1
             data_security_mode: SINGLE_USER
-            custom_tags:
-              Project: LifeSciencesAgent
-              Component: ModelDeployment
 
-          libraries:
-            - pypi:
-                package: databricks-agents
-            - pypi:
-                package: mlflow-skinny[databricks]
-            - pypi:
-                package: databricks-sdk
+        - task_key: eval_dataset
+          depends_on:
+            - task_key: data_generation
+          notebook_task:
+            notebook_path: ../notebooks/00_setup/04_eval_dataset.py
+            base_parameters:
+              catalog: ${var.catalog}
+              schema: ${var.schema}
+          new_cluster:
+            spark_version: 16.4.x-scala2.12
+            node_type_id: ${var.cluster_node_type}
+            num_workers: 1
+            data_security_mode: SINGLE_USER
 
-          timeout_seconds: 3600
-          max_retries: 1
+        - task_key: grant_permissions
+          depends_on:
+            - task_key: eval_dataset
+            - task_key: uc_functions
+          notebook_task:
+            notebook_path: ../notebooks/00_setup/05_grant_permissions.py
+            base_parameters:
+              catalog: ${var.catalog}
+              schema: ${var.schema}
+          new_cluster:
+            spark_version: 16.4.x-scala2.12
+            node_type_id: ${var.cluster_node_type}
+            num_workers: 0
+            data_security_mode: SINGLE_USER
 
-      email_notifications:
-        on_failure:
-          - ${workspace.current_user.userName}
-        on_success:
-          - ${workspace.current_user.userName}
-
-      tags:
-        environment: ${bundle.target}
-        project: lifesciences_agent
-        component: workflow
-
-    lifesciences_context_for_genie_workflow:
-      name: "[${bundle.target}] Life Sciences - Context for Genie Agent Workflow"
-
+    agentbench_benchmark:
+      name: "[${bundle.target}] AgentBench - Full Benchmark Run"
       tasks:
-        - task_key: build_and_log_model
+        - task_key: run_benchmark
           notebook_task:
-            notebook_path: ../03_context_for_genie.py
+            notebook_path: ../notebooks/evals/E02_run_full_benchmark.py
             base_parameters:
               catalog: ${var.catalog}
               schema: ${var.schema}
-              sql_warehouse_id: ${var.sql_warehouse_id}
-
           new_cluster:
             spark_version: 16.4.x-scala2.12
             node_type_id: ${var.cluster_node_type}
             num_workers: 2
             data_security_mode: SINGLE_USER
-            custom_tags:
-              Project: LifeSciencesAgent
-              Component: ModelBuild
-
-          libraries:
-            - pypi:
-                package: langgraph
-            - pypi:
-                package: databricks-agents
-            - pypi:
-                package: databricks-langchain
-            - pypi:
-                package: databricks-vectorsearch
-            - pypi:
-                package: mlflow-skinny[databricks]
-            - pypi:
-                package: databricks-sdk
-
-          timeout_seconds: 3600
-          max_retries: 1
-
-        - task_key: evaluate_and_promote
-          depends_on:
-            - task_key: build_and_log_model
-
-          notebook_task:
-            notebook_path: ../04_evaluate_and_promote.py
-            base_parameters:
-              model_name: ${var.catalog}.${var.schema}.lifesciences_genie_agent
-              catalog: ${var.catalog}
-              schema: ${var.schema}
-              promotion_threshold: "0.7"
-              evaluation_metric: relevance
-
-          new_cluster:
-            spark_version: 16.4.x-scala2.12
-            node_type_id: ${var.cluster_node_type}
-            num_workers: 2
-            data_security_mode: SINGLE_USER
-            custom_tags:
-              Project: LifeSciencesAgent
-              Component: ModelEvaluation
-
-          libraries:
-            - pypi:
-                package: mlflow-skinny[databricks]
-
-          timeout_seconds: 3600
-          max_retries: 1
-
-        - task_key: deploy_model
-          depends_on:
-            - task_key: evaluate_and_promote
-
-          notebook_task:
-            notebook_path: ../05_deploy_agent.py
-            base_parameters:
-              model_name: ${var.catalog}.${var.schema}.lifesciences_genie_agent
-              catalog: ${var.catalog}
-              schema: ${var.schema}
-              model_alias: champion
-              endpoint_name: ""
-
-          new_cluster:
-            spark_version: 16.4.x-scala2.12
-            node_type_id: ${var.cluster_node_type}
-            num_workers: 2
-            data_security_mode: SINGLE_USER
-            custom_tags:
-              Project: LifeSciencesAgent
-              Component: ModelDeployment
-
-          libraries:
-            - pypi:
-                package: databricks-agents
-            - pypi:
-                package: mlflow-skinny[databricks]
-            - pypi:
-                package: databricks-sdk
-
-          timeout_seconds: 3600
-          max_retries: 1
-
-      email_notifications:
-        on_failure:
-          - ${workspace.current_user.userName}
-        on_success:
-          - ${workspace.current_user.userName}
-
-      tags:
-        environment: ${bundle.target}
-        project: lifesciences_agent
-        component: workflow
