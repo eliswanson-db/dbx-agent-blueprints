@@ -92,9 +92,9 @@ def execute_read_sql(sql: str, catalog: str, schema: str) -> list[dict]:
     return [row.asDict() for row in df.collect()]
 
 
-def load_eval_dataset(catalog: str, schema: str) -> list[dict]:
-    """Load the eval dataset from Unity Catalog into a list of dicts."""
-    df = spark.table(f"`{catalog}`.`{schema}`.eval_dataset_v1")
+def load_eval_dataset(catalog: str, schema: str = "evals") -> list[dict]:
+    """Load the eval dataset from the evals schema in Unity Catalog."""
+    df = spark.table(f"`{catalog}`.`evals`.eval_dataset_v1")
     return [row.asDict() for row in df.collect()]
 
 # COMMAND ----------

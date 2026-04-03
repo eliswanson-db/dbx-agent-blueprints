@@ -18,10 +18,24 @@
 dbutils.widgets.text("catalog", "agentbench", "Catalog")
 dbutils.widgets.text("schema", "clinical_trials", "Schema")
 dbutils.widgets.text("approaches", "", "Comma-separated approach short_ids (blank = all)")
+dbutils.widgets.dropdown("mode", "full", ["full", "quick_test"], "Benchmark mode")
+dbutils.widgets.text("max_questions", "0", "Max questions (0 = all)")
 
 catalog = dbutils.widgets.get("catalog")
 schema = dbutils.widgets.get("schema")
 approaches_filter = [a.strip() for a in dbutils.widgets.get("approaches").split(",") if a.strip()]
+benchmark_mode = dbutils.widgets.get("mode")
+max_questions = int(dbutils.widgets.get("max_questions") or "0")
+
+QUICK_TEST_APPROACHES = ["R01", "R02", "R03"]
+QUICK_TEST_MAX_QUESTIONS = 5
+
+if benchmark_mode == "quick_test":
+    if not approaches_filter:
+        approaches_filter = QUICK_TEST_APPROACHES
+    if max_questions <= 0:
+        max_questions = QUICK_TEST_MAX_QUESTIONS
+    print(f"QUICK TEST MODE: approaches={approaches_filter}, max_questions={max_questions}")
 
 BENCHMARK_TABLE = f"{catalog}.evals.benchmark_results"
 
@@ -58,13 +72,17 @@ BENCHMARK_TABLE = f"{catalog}.evals.benchmark_results"
 import time
 import hashlib
 import mlflow
+from collections import defaultdict
 from databricks.sdk import WorkspaceClient
 
 w = WorkspaceClient()
 
+_call_metrics: list[dict] = []
+
 
 def _build_predict_fn(endpoint_name: str, approach_id: str):
-    """Build a predict_fn that queries a serving endpoint and returns BenchmarkPrediction."""
+    """Build a predict_fn that queries a serving endpoint, returns BenchmarkPrediction,
+    and appends per-call latency/tokens to _call_metrics for downstream persistence."""
     def _approach(question: str) -> BenchmarkPrediction:
         t0 = time.perf_counter()
         resp = w.serving_endpoints.query(
@@ -77,6 +95,7 @@ def _build_predict_fn(endpoint_name: str, approach_id: str):
             answer = resp.choices[0].message.content
         tokens = getattr(resp, "usage", None)
         token_count = (tokens.total_tokens if tokens else 0) if tokens else 0
+        _call_metrics.append({"question": question, "latency_ms": latency, "token_count": token_count})
         return BenchmarkPrediction(
             answer=answer, latency_ms=latency, token_count=token_count,
         )
@@ -96,31 +115,76 @@ def run_approach_benchmark(approach_fn, approach_name, dataset, scorers=None):
         return results, run.info.run_id
 
 
-def flatten_results(results, approach_name, run_id, eval_rows):
-    """Convert mlflow.genai.evaluate results into flat rows for Delta INSERT."""
+def flatten_results(results, approach_name, run_id, eval_rows, call_metrics):
+    """Convert mlflow.genai.evaluate results + operational metrics into flat rows.
+
+    Emits per-scorer rows (tier="all") from results.metrics, plus synthetic
+    latency_ms_mean and token_count_mean rows broken down by tier.
+    """
     flat = []
+    all_latencies = [m["latency_ms"] for m in call_metrics]
+    all_tokens = [m["token_count"] for m in call_metrics]
+    mean_lat = sum(all_latencies) / len(all_latencies) if all_latencies else 0.0
+    mean_tok = sum(all_tokens) / len(all_tokens) if all_tokens else 0.0
+
     for metric_name, value in (results.metrics or {}).items():
         flat.append({
-            "approach": approach_name,
-            "tier": "all",
-            "scorer": metric_name,
+            "approach": approach_name, "tier": "all", "scorer": metric_name,
             "score": float(value) if value is not None else 0.0,
-            "run_id": run_id,
+            "run_id": run_id, "latency_ms": mean_lat, "token_count": int(mean_tok),
         })
+
+    flat.append({"approach": approach_name, "tier": "all", "scorer": "latency_ms_mean",
+                 "score": mean_lat, "run_id": run_id, "latency_ms": mean_lat, "token_count": int(mean_tok)})
+    flat.append({"approach": approach_name, "tier": "all", "scorer": "token_count_mean",
+                 "score": mean_tok, "run_id": run_id, "latency_ms": mean_lat, "token_count": int(mean_tok)})
+
+    q_to_tier = {r.get("question", ""): r.get("tier", "all") for r in eval_rows}
+    tier_metrics = defaultdict(lambda: {"latencies": [], "tokens": []})
+    for m in call_metrics:
+        tier = q_to_tier.get(m["question"], "all")
+        tier_metrics[tier]["latencies"].append(m["latency_ms"])
+        tier_metrics[tier]["tokens"].append(m["token_count"])
+
+    for tier, vals in tier_metrics.items():
+        t_lat = sum(vals["latencies"]) / len(vals["latencies"]) if vals["latencies"] else 0.0
+        t_tok = sum(vals["tokens"]) / len(vals["tokens"]) if vals["tokens"] else 0.0
+        flat.append({"approach": approach_name, "tier": tier, "scorer": "latency_ms_mean",
+                     "score": t_lat, "run_id": run_id, "latency_ms": t_lat, "token_count": int(t_tok)})
+        flat.append({"approach": approach_name, "tier": tier, "scorer": "token_count_mean",
+                     "score": t_tok, "run_id": run_id, "latency_ms": t_lat, "token_count": int(t_tok)})
+
     return flat
 
+
+_schema_migrated = False
+
+def _ensure_benchmark_schema():
+    """Add latency_ms / token_count columns if the table predates them."""
+    global _schema_migrated
+    if _schema_migrated:
+        return
+    cols = {r.col_name for r in spark.sql(f"DESCRIBE TABLE {BENCHMARK_TABLE}").collect()}
+    if "latency_ms" not in cols:
+        spark.sql(f"ALTER TABLE {BENCHMARK_TABLE} ADD COLUMNS (latency_ms DOUBLE)")
+    if "token_count" not in cols:
+        spark.sql(f"ALTER TABLE {BENCHMARK_TABLE} ADD COLUMNS (token_count INT)")
+    _schema_migrated = True
 
 def write_results_to_delta(rows: list[dict]):
     """Append result rows to the benchmark_results Delta table."""
     if not rows:
         return
+    _ensure_benchmark_schema()
     values = []
     for r in rows:
         a = r["approach"].replace("'", "''")
         t = r["tier"].replace("'", "''")
         s = r["scorer"].replace("'", "''")
-        values.append(f"('{a}', '{t}', '{s}', {r['score']}, '{r['run_id']}')")
-    sql = f"INSERT INTO {BENCHMARK_TABLE} (approach, tier, scorer, score, run_id) VALUES {', '.join(values)}"
+        lat = r.get("latency_ms", 0.0)
+        tok = r.get("token_count", 0)
+        values.append(f"('{a}', '{t}', '{s}', {r['score']}, '{r['run_id']}', {lat}, {tok})")
+    sql = f"INSERT INTO {BENCHMARK_TABLE} (approach, tier, scorer, score, run_id, latency_ms, token_count) VALUES {', '.join(values)}"
     spark.sql(sql)
 
 # COMMAND ----------
@@ -183,14 +247,29 @@ print("Takeaway: always write explicit error rows and use null-aware aggregation
 
 # COMMAND ----------
 
+import sys, os
+_nb_dir = os.path.dirname(os.path.abspath(__file__)) if "__file__" in dir() else os.getcwd()
+_bundle_root = os.path.normpath(os.path.join(_nb_dir, "..", ".."))
+if _bundle_root not in sys.path:
+    sys.path.insert(0, _bundle_root)
+
 from backend.models.approach import APPROACHES
-from backend.services.approach_registry import list_approaches
 
 eval_rows = load_eval_dataset(catalog, schema)
-eval_data = [
-    {"inputs": {"question": r["question"]}, "expectations": {"expected_response": r.get("gold_answer", "")}}
-    for r in eval_rows if r.get("question")
-]
+eval_data = []
+for r in eval_rows:
+    if not r.get("question"):
+        continue
+    facts = r.get("expected_facts") or []
+    gold = "; ".join(facts) if isinstance(facts, list) else str(facts)
+    eval_data.append(
+        {"inputs": {"question": r["question"]}, "expectations": {"expected_response": gold}}
+    )
+
+if max_questions > 0 and len(eval_data) > max_questions:
+    eval_data = eval_data[:max_questions]
+    eval_rows = eval_rows[:max_questions]
+    print(f"Truncated eval dataset to {max_questions} questions (mode={benchmark_mode})")
 
 dataset_hash = hashlib.md5(str(sorted([r["inputs"]["question"] for r in eval_data])).encode()).hexdigest()[:12]
 
@@ -226,12 +305,13 @@ with mlflow.start_run(run_name=f"E02_benchmark_{dataset_hash}") as parent_run:
 
     for i, (key, approach) in enumerate(target_approaches):
         print(f"\n[{i+1}/{len(target_approaches)}] Benchmarking {approach.short_id} ({approach.endpoint_name})...")
+        _call_metrics.clear()
         predict_fn = _build_predict_fn(approach.endpoint_name, approach.short_id)
         scorers = get_scorers(approach.short_id)
 
         try:
             results, run_id = run_approach_benchmark(predict_fn, approach.short_id, eval_data, scorers)
-            flat = flatten_results(results, approach.short_id, run_id, eval_data)
+            flat = flatten_results(results, approach.short_id, run_id, eval_rows, list(_call_metrics))
             all_results.extend(flat)
             print(f"  {approach.short_id}: {len(flat)} metric rows logged")
         except Exception as e:
@@ -239,6 +319,7 @@ with mlflow.start_run(run_name=f"E02_benchmark_{dataset_hash}") as parent_run:
             all_results.append({
                 "approach": approach.short_id, "tier": "all",
                 "scorer": "error", "score": 0.0, "run_id": parent_run.info.run_id,
+                "latency_ms": 0.0, "token_count": 0,
             })
 
     if all_results:

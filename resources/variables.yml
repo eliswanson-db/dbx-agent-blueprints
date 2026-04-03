@@ -22,3 +22,11 @@ variables:
   cluster_node_type:
     description: Node type for job clusters
     default: i3.xlarge
+
+  benchmark_mode:
+    description: "Benchmark mode: 'full' for all approaches/questions, 'quick_test' for 3 approaches x 5 questions"
+    default: full
+
+  deploy_approaches:
+    description: "Comma-separated approach IDs to deploy as serving endpoints"
+    default: "R01,R02,R03"

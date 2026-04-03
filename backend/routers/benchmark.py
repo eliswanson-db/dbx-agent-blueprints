@@ -17,10 +17,13 @@ CATALOG = os.getenv("CATALOG", "agentbench")
 SCHEMA = os.getenv("SCHEMA", "clinical_trials")
 
 _jobs: dict[str, dict] = {}
+_call_metrics: list[dict] = []
+_schema_migrated = False
 
 
 def _build_predict_fn(endpoint_name: str):
-    """Build a predict_fn that calls a serving endpoint for mlflow.genai.evaluate."""
+    """Build a predict_fn that calls a serving endpoint for mlflow.genai.evaluate.
+    Also appends per-call latency/tokens to _call_metrics."""
     from databricks.sdk.service.serving import ChatMessage, ChatMessageRole
 
     w = get_workspace_client()
@@ -34,6 +37,9 @@ def _build_predict_fn(endpoint_name: str):
         latency_ms = (time.perf_counter() - t0) * 1000
         answer = resp.choices[0].message.content if resp.choices else ""
         trace_id = getattr(resp, "databricks_output", {}).get("trace", {}).get("trace_id")
+        tokens = getattr(resp, "usage", None)
+        token_count = (tokens.total_tokens if tokens else 0) if tokens else 0
+        _call_metrics.append({"question": question, "latency_ms": latency_ms, "token_count": token_count})
         return {
             "answer": answer,
             "trace_id": trace_id,
@@ -52,25 +58,44 @@ def _load_eval_dataset(tiers: list[str] | None = None) -> list[dict]:
     return execute_sql(sql)
 
 
+def _ensure_benchmark_schema():
+    """Add latency_ms / token_count columns if the table predates them."""
+    global _schema_migrated
+    if _schema_migrated:
+        return
+    table = f"{CATALOG}.evals.benchmark_results"
+    rows = execute_sql(f"DESCRIBE TABLE {table}")
+    cols = {r.get("col_name", r.get("column_name", "")) for r in rows}
+    if "latency_ms" not in cols:
+        execute_sql(f"ALTER TABLE {table} ADD COLUMNS (latency_ms DOUBLE)")
+    if "token_count" not in cols:
+        execute_sql(f"ALTER TABLE {table} ADD COLUMNS (token_count INT)")
+    _schema_migrated = True
+
 def _write_results(results: list[dict], run_id: str):
     """Write benchmark results to Delta via INSERT."""
     if not results:
         return
+    _ensure_benchmark_schema()
     values = []
     for r in results:
         approach = r.get("approach", "").replace("'", "''")
         tier = r.get("tier", "").replace("'", "''")
         scorer = r.get("scorer", "").replace("'", "''")
         score = float(r.get("score", 0))
-        values.append(f"('{approach}', '{tier}', '{scorer}', {score}, '{run_id}')")
+        lat = r.get("latency_ms", 0.0)
+        tok = r.get("token_count", 0)
+        values.append(f"('{approach}', '{tier}', '{scorer}', {score}, '{run_id}', {lat}, {tok})")
     sql = (
-        f"INSERT INTO {CATALOG}.evals.benchmark_results (approach, tier, scorer, score, run_id) "
+        f"INSERT INTO {CATALOG}.evals.benchmark_results "
+        f"(approach, tier, scorer, score, run_id, latency_ms, token_count) "
         f"VALUES {', '.join(values)}"
     )
     execute_sql(sql)
 
 
-def _run_benchmark_job(job_id: str, approaches: list[str], dataset_version: str, tiers: list[str] | None = None):
+def _run_benchmark_job(job_id: str, approaches: list[str], dataset_version: str,
+                       tiers: list[str] | None = None, max_questions: int | None = None):
     """Background task: run mlflow.genai.evaluate per approach and write results."""
     import mlflow
     from mlflow.genai.scorers import Correctness, RelevanceToQuery, Safety
@@ -85,19 +110,24 @@ def _run_benchmark_job(job_id: str, approaches: list[str], dataset_version: str,
         _jobs[job_id]["detail"] = "No eval dataset rows found."
         return
 
+    if max_questions and max_questions > 0:
+        eval_rows = eval_rows[:max_questions]
+
     eval_data = []
     for row in eval_rows:
         q = row.get("question")
         if not q:
             continue
         item = {"inputs": {"question": q}}
-        gold = row.get("gold_answer") or row.get("expected_response")
+        facts = row.get("expected_facts") or []
+        gold = "; ".join(facts) if isinstance(facts, list) else str(facts)
         if gold:
             item["expectations"] = {"expected_response": gold}
         eval_data.append(item)
 
     all_results = []
     total = len(approaches)
+    q_to_tier = {r.get("question", ""): r.get("tier", "all") for r in eval_rows}
 
     for i, approach_id in enumerate(approaches):
         endpoint = get_endpoint_name(approach_id)
@@ -106,6 +136,7 @@ def _run_benchmark_job(job_id: str, approaches: list[str], dataset_version: str,
             continue
 
         logger.info("Benchmarking %s (%s) [%d/%d]", approach_id, endpoint, i + 1, total)
+        _call_metrics.clear()
         predict_fn = _build_predict_fn(endpoint)
 
         try:
@@ -116,21 +147,41 @@ def _run_benchmark_job(job_id: str, approaches: list[str], dataset_version: str,
                     predict_fn=predict_fn,
                     scorers=scorers,
                 )
+                metrics_snapshot = list(_call_metrics)
+                all_lat = [m["latency_ms"] for m in metrics_snapshot]
+                all_tok = [m["token_count"] for m in metrics_snapshot]
+                mean_lat = sum(all_lat) / len(all_lat) if all_lat else 0.0
+                mean_tok = sum(all_tok) / len(all_tok) if all_tok else 0.0
+
                 for scorer_name, value in (results.metrics or {}).items():
-                    tier_tag = "all"
                     all_results.append({
-                        "approach": approach_id,
-                        "tier": tier_tag,
-                        "scorer": scorer_name,
+                        "approach": approach_id, "tier": "all", "scorer": scorer_name,
                         "score": float(value) if value is not None else 0.0,
+                        "latency_ms": mean_lat, "token_count": int(mean_tok),
                     })
+                all_results.append({"approach": approach_id, "tier": "all", "scorer": "latency_ms_mean",
+                                    "score": mean_lat, "latency_ms": mean_lat, "token_count": int(mean_tok)})
+                all_results.append({"approach": approach_id, "tier": "all", "scorer": "token_count_mean",
+                                    "score": mean_tok, "latency_ms": mean_lat, "token_count": int(mean_tok)})
+
+                from collections import defaultdict
+                tier_agg = defaultdict(lambda: {"lat": [], "tok": []})
+                for m in metrics_snapshot:
+                    t = q_to_tier.get(m["question"], "all")
+                    tier_agg[t]["lat"].append(m["latency_ms"])
+                    tier_agg[t]["tok"].append(m["token_count"])
+                for tier, vals in tier_agg.items():
+                    t_lat = sum(vals["lat"]) / len(vals["lat"]) if vals["lat"] else 0.0
+                    t_tok = sum(vals["tok"]) / len(vals["tok"]) if vals["tok"] else 0.0
+                    all_results.append({"approach": approach_id, "tier": tier, "scorer": "latency_ms_mean",
+                                        "score": t_lat, "latency_ms": t_lat, "token_count": int(t_tok)})
+                    all_results.append({"approach": approach_id, "tier": tier, "scorer": "token_count_mean",
+                                        "score": t_tok, "latency_ms": t_lat, "token_count": int(t_tok)})
         except Exception as e:
             logger.error("Benchmark failed for %s: %s", approach_id, e)
             all_results.append({
-                "approach": approach_id,
-                "tier": "all",
-                "scorer": "error",
-                "score": 0.0,
+                "approach": approach_id, "tier": "all", "scorer": "error",
+                "score": 0.0, "latency_ms": 0.0, "token_count": 0,
             })
 
         _jobs[job_id]["progress"] = (i + 1) / total
@@ -152,7 +203,8 @@ async def run_benchmark(request: BenchmarkRequest, background_tasks: BackgroundT
     job_id = str(uuid.uuid4())
     _jobs[job_id] = {"status": "queued", "approaches": request.approaches}
     background_tasks.add_task(
-        _run_benchmark_job, job_id, request.approaches, request.dataset_version, request.tiers
+        _run_benchmark_job, job_id, request.approaches, request.dataset_version,
+        request.tiers, request.max_questions,
     )
     return BenchmarkJobStatus(job_id=job_id, status="queued")
 

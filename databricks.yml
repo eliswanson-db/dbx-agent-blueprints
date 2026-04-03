@@ -10,6 +10,7 @@ sync:
   include:
     - backend/**
     - frontend/dist/**
+    - agents/**
 
 targets:
   dev:

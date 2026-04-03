@@ -39,6 +39,8 @@ CREATE TABLE IF NOT EXISTS `{catalog}`.`evals`.`benchmark_results` (
   scorer STRING,
   score DOUBLE,
   run_id STRING,
+  latency_ms DOUBLE,
+  token_count INT,
   created_at TIMESTAMP DEFAULT current_timestamp()
 )
 USING DELTA

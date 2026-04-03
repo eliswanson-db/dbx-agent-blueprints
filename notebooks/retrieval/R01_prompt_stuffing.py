@@ -157,14 +157,15 @@ raw_eval = load_eval_dataset(catalog, schema)
 eval_data = []
 for row in raw_eval:
     q = row.get("question") or row.get("query")
-    gold = row.get("gold_answer") or row.get("expected_response")
+    facts = row.get("expected_facts") or []
+    gold = "; ".join(facts) if isinstance(facts, list) else str(facts)
     if not q or not gold:
         continue
     eval_data.append(
         {"inputs": {"question": q}, "expectations": {"expected_response": gold}}
     )
 
-assert eval_data, "eval_dataset_v1 rows need question and gold_answer (or expected_response)"
+assert eval_data, "eval_dataset_v1 returned no rows with question and expected_facts"
 
 with mlflow.start_run(run_name="R01_prompt_stuffing"):
     results = mlflow.genai.evaluate(

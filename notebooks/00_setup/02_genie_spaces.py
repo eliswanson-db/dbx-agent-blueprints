@@ -1,15 +1,15 @@
 # Databricks notebook source
 # MAGIC %md
-# MAGIC # Genie Space Setup Guide
+# MAGIC # Genie Space Setup (Automated)
 # MAGIC
-# MAGIC This notebook documents the creation of two Genie spaces for AgentBench.
-# MAGIC Genie spaces are configured via the Databricks UI, but the Genie **API** is
-# MAGIC called programmatically by agent notebooks. This guide walks through both.
+# MAGIC Creates two Genie spaces for AgentBench via the REST API, adds curated SQL
+# MAGIC instructions as sample questions, and persists the space IDs to a Delta config
+# MAGIC table for downstream notebooks (R03, R04, R05, R09) to read programmatically.
 # MAGIC
 # MAGIC | Genie Space | Backing Tables | Focus |
 # MAGIC |-------------|---------------|-------|
 # MAGIC | `genie_trials_analytics` | trials, patients, adverse_events, lab_results | Clinical analytics: incidence rates, cohort filters, survival stats |
-# MAGIC | `genie_operations` | site_performance, protocol_amendments (metadata) | Operational: enrollment rates, query rates, site deviations |
+# MAGIC | `genie_operations` | site_performance, protocol_amendments | Operational: enrollment rates, query rates, site deviations |
 
 # COMMAND ----------
 
@@ -20,222 +20,177 @@
 
 dbutils.widgets.text("catalog", "agentbench", "Catalog")
 dbutils.widgets.text("schema", "clinical_trials", "Schema")
-dbutils.widgets.text("sql_warehouse_id", "9f4807aa9999e7f4", "SQL Warehouse ID")
+dbutils.widgets.text("sql_warehouse_id", "", "SQL Warehouse ID (blank = auto-detect)")
 
 catalog = dbutils.widgets.get("catalog")
 schema = dbutils.widgets.get("schema")
-sql_warehouse_id = dbutils.widgets.get("sql_warehouse_id")
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ## Step 1: Create Genie Space via UI
-# MAGIC
-# MAGIC Navigate to **Genie** in the left sidebar of the Databricks workspace.
-# MAGIC
-# MAGIC ### Genie Space 1: `genie_trials_analytics`
-# MAGIC
-# MAGIC 1. Click **New Genie Space**
-# MAGIC 2. Name: `genie_trials_analytics`
-# MAGIC 3. SQL Warehouse: select your serverless SQL warehouse
-# MAGIC 4. Add tables:
-# MAGIC    - `agentbench.clinical_trials.trials`
-# MAGIC    - `agentbench.clinical_trials.patients`
-# MAGIC    - `agentbench.clinical_trials.adverse_events`
-# MAGIC    - `agentbench.clinical_trials.lab_results`
-# MAGIC 5. Click **Save**
-# MAGIC
-# MAGIC ### Genie Space 2: `genie_operations`
-# MAGIC
-# MAGIC 1. Click **New Genie Space**
-# MAGIC 2. Name: `genie_operations`
-# MAGIC 3. Add tables:
-# MAGIC    - `agentbench.clinical_trials.site_performance`
-# MAGIC    - `agentbench.clinical_trials.protocol_amendments`
-# MAGIC 4. Click **Save**
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ## Step 2: Add Instructions (Example SQL Queries)
-# MAGIC
-# MAGIC In each Genie Space, click the **Instructions** tab and add these example queries.
-# MAGIC These train Genie's NL-to-SQL on domain patterns.
-# MAGIC
-# MAGIC ### genie_trials_analytics — Example Instructions
-# MAGIC
-# MAGIC ```sql
-# MAGIC -- Count of trials by phase and status
-# MAGIC SELECT phase, status, COUNT(*) AS trial_count
-# MAGIC FROM agentbench.clinical_trials.trials
-# MAGIC GROUP BY phase, status ORDER BY phase, trial_count DESC;
-# MAGIC
-# MAGIC -- Median overall survival by indication for Phase III trials
-# MAGIC SELECT t.indication,
-# MAGIC        PERCENTILE_APPROX(p.overall_survival_days, 0.5) AS median_os_days
-# MAGIC FROM agentbench.clinical_trials.patients p
-# MAGIC JOIN agentbench.clinical_trials.trials t ON p.trial_id = t.trial_id
-# MAGIC WHERE t.phase = 'Phase III'
-# MAGIC GROUP BY t.indication ORDER BY median_os_days DESC;
-# MAGIC
-# MAGIC -- Grade 3+ adverse event rate per trial
-# MAGIC SELECT ae.trial_id,
-# MAGIC        COUNT(DISTINCT ae.patient_id) AS patients_with_grade3plus,
-# MAGIC        COUNT(DISTINCT p.patient_id) AS total_patients,
-# MAGIC        ROUND(COUNT(DISTINCT ae.patient_id) / COUNT(DISTINCT p.patient_id), 3) AS ae_rate
-# MAGIC FROM agentbench.clinical_trials.adverse_events ae
-# MAGIC JOIN agentbench.clinical_trials.patients p ON ae.trial_id = p.trial_id
-# MAGIC WHERE ae.grade >= 3
-# MAGIC GROUP BY ae.trial_id ORDER BY ae_rate DESC;
-# MAGIC
-# MAGIC -- Patient cohort: NSCLC, ECOG ≤ 1, prior platinum therapy
-# MAGIC SELECT p.*
-# MAGIC FROM agentbench.clinical_trials.patients p
-# MAGIC JOIN agentbench.clinical_trials.trials t ON p.trial_id = t.trial_id
-# MAGIC WHERE t.indication = 'NSCLC'
-# MAGIC   AND p.ecog_score <= 1
-# MAGIC   AND t.prior_therapy_required = 'platinum';
-# MAGIC
-# MAGIC -- Hematologic AE incidence by SOC
-# MAGIC SELECT soc, grade, COUNT(*) AS event_count
-# MAGIC FROM agentbench.clinical_trials.adverse_events
-# MAGIC WHERE soc = 'Blood'
-# MAGIC GROUP BY soc, grade ORDER BY grade;
-# MAGIC
-# MAGIC -- Lab result trends: mean WBC by visit window
-# MAGIC SELECT FLOOR(visit_day / 30) AS month,
-# MAGIC        ROUND(AVG(value), 2) AS mean_wbc
-# MAGIC FROM agentbench.clinical_trials.lab_results
-# MAGIC WHERE test_name = 'WBC'
-# MAGIC GROUP BY month ORDER BY month;
-# MAGIC
-# MAGIC -- Discontinuation reasons by arm
-# MAGIC SELECT arm, discontinuation_reason, COUNT(*) AS n
-# MAGIC FROM agentbench.clinical_trials.patients
-# MAGIC WHERE discontinuation_reason IS NOT NULL
-# MAGIC GROUP BY arm, discontinuation_reason ORDER BY arm, n DESC;
-# MAGIC
-# MAGIC -- Progression-free survival comparison across arms for a trial
-# MAGIC SELECT arm,
-# MAGIC        PERCENTILE_APPROX(progression_free_survival_days, 0.5) AS median_pfs,
-# MAGIC        COUNT(*) AS n
-# MAGIC FROM agentbench.clinical_trials.patients
-# MAGIC WHERE trial_id = 'NCT00000001'
-# MAGIC GROUP BY arm;
-# MAGIC
-# MAGIC -- Flagged lab results (H or L) by test name
-# MAGIC SELECT test_name, flag, COUNT(*) AS n
-# MAGIC FROM agentbench.clinical_trials.lab_results
-# MAGIC WHERE flag IN ('H', 'L')
-# MAGIC GROUP BY test_name, flag ORDER BY n DESC;
-# MAGIC
-# MAGIC -- Top 10 most common adverse event terms
-# MAGIC SELECT ae_term, COUNT(*) AS occurrence
-# MAGIC FROM agentbench.clinical_trials.adverse_events
-# MAGIC GROUP BY ae_term ORDER BY occurrence DESC LIMIT 10;
-# MAGIC ```
-# MAGIC
-# MAGIC ### genie_operations — Example Instructions
-# MAGIC
-# MAGIC ```sql
-# MAGIC -- Screen failure rate by country
-# MAGIC SELECT country, ROUND(AVG(screen_failure_rate), 3) AS avg_screen_failure
-# MAGIC FROM agentbench.clinical_trials.site_performance
-# MAGIC GROUP BY country ORDER BY avg_screen_failure DESC;
-# MAGIC
-# MAGIC -- Sites with highest protocol deviation counts
-# MAGIC SELECT site_id, trial_id, protocol_deviation_count
-# MAGIC FROM agentbench.clinical_trials.site_performance
-# MAGIC ORDER BY protocol_deviation_count DESC LIMIT 20;
-# MAGIC
-# MAGIC -- Enrollment rate by trial
-# MAGIC SELECT trial_id, ROUND(AVG(enrollment_rate), 2) AS avg_enrollment_rate, COUNT(*) AS site_count
-# MAGIC FROM agentbench.clinical_trials.site_performance
-# MAGIC GROUP BY trial_id ORDER BY avg_enrollment_rate DESC;
-# MAGIC
-# MAGIC -- Protocol amendments by type
-# MAGIC SELECT amendment_type, COUNT(*) AS amendment_count
-# MAGIC FROM agentbench.clinical_trials.protocol_amendments
-# MAGIC GROUP BY amendment_type ORDER BY amendment_count DESC;
-# MAGIC
-# MAGIC -- Amendments per trial (most amended trials)
-# MAGIC SELECT trial_id, COUNT(*) AS amendment_count, MAX(version_number) AS latest_version
-# MAGIC FROM agentbench.clinical_trials.protocol_amendments
-# MAGIC GROUP BY trial_id ORDER BY amendment_count DESC LIMIT 20;
-# MAGIC
-# MAGIC -- Data query rate vs enrollment rate (site quality)
-# MAGIC SELECT site_id, trial_id, enrollment_rate, data_query_rate,
-# MAGIC        ROUND(data_query_rate / NULLIF(enrollment_rate, 0), 3) AS query_per_enrolled
-# MAGIC FROM agentbench.clinical_trials.site_performance
-# MAGIC ORDER BY query_per_enrolled DESC LIMIT 20;
-# MAGIC
-# MAGIC -- Sites in EU with high screen failure
-# MAGIC SELECT site_id, trial_id, country, screen_failure_rate
-# MAGIC FROM agentbench.clinical_trials.site_performance
-# MAGIC WHERE country IN ('UK', 'Germany', 'France')
-# MAGIC   AND screen_failure_rate > 0.25
-# MAGIC ORDER BY screen_failure_rate DESC;
-# MAGIC ```
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ## Step 3: Add Column Descriptions and Synonyms
-# MAGIC
-# MAGIC In each Genie Space's **Instructions**, add a glossary section:
-# MAGIC
-# MAGIC ```
-# MAGIC Column synonyms and glossary:
-# MAGIC - "AE" or "adverse event" → adverse_events table
-# MAGIC - "OS" or "overall survival" → overall_survival_days column
-# MAGIC - "PFS" or "progression-free survival" → progression_free_survival_days column
-# MAGIC - "ECOG" or "performance status" → ecog_score column
-# MAGIC - "Grade 3+" means grade >= 3 in adverse_events
-# MAGIC - "hematologic" AEs → soc = 'Blood'
-# MAGIC - "GI" AEs → soc = 'Gastrointestinal'
-# MAGIC - "screen failure" → screen_failure_rate in site_performance
-# MAGIC - "protocol deviation" → protocol_deviation_count
-# MAGIC ```
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ## Step 4: Verify Genie API Access
-# MAGIC
-# MAGIC After creating both spaces, retrieve the space IDs from the URL
-# MAGIC (e.g., `https://<workspace>/genie/rooms/<space_id>`) and test API access below.
+sql_warehouse_id = dbutils.widgets.get("sql_warehouse_id").strip()
 
 # COMMAND ----------
 
 from databricks.sdk import WorkspaceClient
+import json, time
 
 w = WorkspaceClient()
 
-# Replace these with your actual Genie space IDs from the UI
-GENIE_TRIALS_SPACE_ID = dbutils.widgets.get("genie_trials_space_id") if "genie_trials_space_id" in [w.name for w in dbutils.widgets.getAll()] else "REPLACE_ME"
-GENIE_OPS_SPACE_ID = "REPLACE_ME"
-
-print(f"Trials analytics space ID: {GENIE_TRIALS_SPACE_ID}")
-print(f"Operations space ID:       {GENIE_OPS_SPACE_ID}")
+if not sql_warehouse_id:
+    warehouses = w.warehouses.list()
+    for wh in sorted(warehouses, key=lambda x: (x.state.value != "RUNNING", x.cluster_size or "")):
+        sql_warehouse_id = wh.id
+        print(f"Auto-selected warehouse: {wh.name} ({wh.id}, state={wh.state.value})")
+        break
+    if not sql_warehouse_id:
+        raise RuntimeError("No SQL warehouses found. Create one or pass sql_warehouse_id.")
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ### Test: Ask Genie a question via API
+# MAGIC ## Space Definitions
+
+# COMMAND ----------
+
+fq = lambda t: f"{catalog}.{schema}.{t}"
+
+SPACES = [
+    {
+        "title": "genie_trials_analytics",
+        "description": (
+            f"Clinical trial analytics over {catalog}.{schema}. "
+            "Tables: trials, patients, adverse_events, lab_results. "
+            "Supports incidence-rate queries, cohort filtering, survival stats, and AE analysis. "
+            "Join on trial_id and patient_id."
+        ),
+        "table_identifiers": [fq("trials"), fq("patients"), fq("adverse_events"), fq("lab_results")],
+        "curated_questions": [
+            "How many Phase III NSCLC trials are currently recruiting?",
+            "What is the median overall survival for Phase III trials by indication?",
+            "What is the Grade 3+ adverse event rate per trial?",
+            "Show discontinuation reasons by arm",
+            "What are the top 10 most common adverse event terms?",
+            "Show flagged lab results by test name",
+            "What is the mean WBC trend by month?",
+        ],
+    },
+    {
+        "title": "genie_operations",
+        "description": (
+            f"Operational metrics over {catalog}.{schema}. "
+            "Tables: site_performance, protocol_amendments. "
+            "Supports enrollment-rate analysis, screen failure rates, protocol deviation counts, "
+            "and amendment history. Join on trial_id and site_id."
+        ),
+        "table_identifiers": [fq("site_performance"), fq("protocol_amendments")],
+        "curated_questions": [
+            "What is the screen failure rate by country?",
+            "Which sites have the highest protocol deviation counts?",
+            "What is the average enrollment rate by trial?",
+            "How many protocol amendments by type?",
+            "Which trials have the most amendments?",
+            "Show EU sites with screen failure rate above 25%",
+        ],
+    },
+]
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Create or Update Spaces via REST API
+
+# COMMAND ----------
+
+def _genie_api(method: str, path: str, body: dict = None):
+    """Call the Genie REST API through the workspace client."""
+    resp = w.api_client.do(method, path, body=body)
+    return resp
+
+def find_existing_space(title: str) -> str | None:
+    """Search for an existing Genie space by title."""
+    try:
+        spaces = _genie_api("GET", "/api/2.0/genie/spaces")
+        for s in spaces.get("spaces", []):
+            if s.get("title") == title:
+                return s["space_id"]
+    except Exception:
+        pass
+    return None
+
+def create_or_update_space(spec: dict) -> str:
+    title = spec["title"]
+    existing_id = find_existing_space(title)
+
+    body = {
+        "title": title,
+        "description": spec["description"],
+        "warehouse_id": sql_warehouse_id,
+        "table_identifiers": spec["table_identifiers"],
+        "curated_questions": spec["curated_questions"],
+    }
+
+    if existing_id:
+        print(f"Updating existing space '{title}' ({existing_id})...")
+        _genie_api("PATCH", f"/api/2.0/genie/spaces/{existing_id}", body=body)
+        return existing_id
+    else:
+        print(f"Creating space '{title}'...")
+        resp = _genie_api("POST", "/api/2.0/genie/spaces", body=body)
+        space_id = resp["space_id"]
+        print(f"  Created: {space_id}")
+        return space_id
+
+# COMMAND ----------
+
+space_ids = {}
+for spec in SPACES:
+    space_ids[spec["title"]] = create_or_update_space(spec)
+
+print(f"\nSpace IDs: {json.dumps(space_ids, indent=2)}")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Persist Space IDs to Config Table
+
+# COMMAND ----------
+
+spark.sql(f"CREATE SCHEMA IF NOT EXISTS `{catalog}`.`evals`")
+
+spark.sql(f"""
+CREATE TABLE IF NOT EXISTS `{catalog}`.`evals`.`genie_config` (
+  space_name STRING,
+  space_id STRING,
+  updated_at TIMESTAMP DEFAULT current_timestamp()
+)
+USING DELTA
+COMMENT 'Genie space IDs for AgentBench retrieval notebooks'
+""")
+
+for name, sid in space_ids.items():
+    spark.sql(f"""
+    MERGE INTO `{catalog}`.`evals`.`genie_config` AS t
+    USING (SELECT '{name}' AS space_name, '{sid}' AS space_id) AS s
+    ON t.space_name = s.space_name
+    WHEN MATCHED THEN UPDATE SET space_id = s.space_id, updated_at = current_timestamp()
+    WHEN NOT MATCHED THEN INSERT (space_name, space_id) VALUES (s.space_name, s.space_id)
+    """)
+
+print("Config table updated:")
+display(spark.table(f"`{catalog}`.`evals`.`genie_config`"))
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Verify: Ask Genie a Test Question
 
 # COMMAND ----------
 
 def ask_genie(space_id: str, question: str, timeout_seconds: int = 60) -> dict:
     """Send a question to a Genie space and poll for the response."""
-    import time
-
     conversation = w.genie.create_conversation(space_id=space_id)
     message = w.genie.create_message(
         space_id=space_id,
         conversation_id=conversation.conversation_id,
         content=question,
     )
-
     msg_id = message.message_id
     start = time.time()
     while time.time() - start < timeout_seconds:
@@ -249,28 +204,21 @@ def ask_genie(space_id: str, question: str, timeout_seconds: int = 60) -> dict:
         time.sleep(2)
     return {"status": "TIMEOUT"}
 
-# COMMAND ----------
-
-if GENIE_TRIALS_SPACE_ID != "REPLACE_ME":
-    test_result = ask_genie(
-        GENIE_TRIALS_SPACE_ID,
-        "How many Phase III NSCLC trials are currently recruiting?"
-    )
+trials_space_id = space_ids.get("genie_trials_analytics")
+if trials_space_id:
+    test_result = ask_genie(trials_space_id, "How many Phase III NSCLC trials are currently recruiting?")
     print(f"Genie response status: {test_result['status']}")
 else:
-    print("Set GENIE_TRIALS_SPACE_ID to test API access.")
+    print("No trials analytics space found.")
 
 # COMMAND ----------
 
 # MAGIC %md
 # MAGIC ### What to notice
 # MAGIC
-# MAGIC Genie spaces are created via UI but queried via the SDK's `genie` API.
-# MAGIC The API is asynchronous — you send a message and poll for completion.
-# MAGIC This polling pattern is wrapped in `genie_client.py` in the backend service layer.
+# MAGIC Genie spaces are now created programmatically via the REST API. The space IDs are
+# MAGIC persisted to `{catalog}.evals.genie_config` so downstream notebooks (R03, R04, R05,
+# MAGIC R09) can read them without hardcoded IDs or manual copy-paste.
 # MAGIC
-# MAGIC The example SQL instructions are critical: they teach Genie the query patterns
-# MAGIC specific to this schema. Without them, Genie may generate syntactically valid
-# MAGIC but semantically wrong SQL (e.g., confusing `overall_survival_days` with a binary
-# MAGIC alive/dead flag). The column synonyms prevent common user-facing terminology
-# MAGIC mismatches.
+# MAGIC The curated questions teach Genie the query patterns specific to this schema.
+# MAGIC Without them, Genie may generate syntactically valid but semantically wrong SQL.

@@ -19,6 +19,7 @@ class BenchmarkRequest(BaseModel):
     approaches: list[str]
     dataset_version: str = "v1"
     tiers: Optional[list[str]] = None
+    max_questions: Optional[int] = None
 
 
 class BenchmarkJobStatus(BaseModel):

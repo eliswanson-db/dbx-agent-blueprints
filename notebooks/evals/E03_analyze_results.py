@@ -108,51 +108,94 @@ else:
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ### Chart 3: Pareto scatter -- mean score vs. error rate
+# MAGIC ### Chart 3: Pareto scatter -- correctness vs. latency and correctness vs. tokens
 
 # COMMAND ----------
 
-approach_stats = df.groupby("approach").agg(
-    mean_score=("score", "mean"),
-    error_count=("scorer", lambda x: (x == "error").sum()),
-    total_rows=("scorer", "count"),
-).reset_index()
-approach_stats["error_rate"] = approach_stats["error_count"] / approach_stats["total_rows"]
-
-def is_pareto_optimal(scores, errors):
-    """Return mask of Pareto-optimal points (maximize score, minimize error_rate)."""
+def is_pareto_optimal(scores, costs):
+    """Return mask of Pareto-optimal points (maximize score, minimize cost)."""
     n = len(scores)
     optimal = np.ones(n, dtype=bool)
     for i in range(n):
         for j in range(n):
             if i == j:
                 continue
-            if scores[j] >= scores[i] and errors[j] <= errors[i] and (scores[j] > scores[i] or errors[j] < errors[i]):
+            if scores[j] >= scores[i] and costs[j] <= costs[i] and (scores[j] > scores[i] or costs[j] < costs[i]):
                 optimal[i] = False
                 break
     return optimal
 
-if len(approach_stats) > 1:
-    pareto_mask = is_pareto_optimal(
-        approach_stats["mean_score"].values, approach_stats["error_rate"].values
-    )
-    fig, ax = plt.subplots(figsize=(10, 7))
-    non_pareto = approach_stats[~pareto_mask]
-    pareto = approach_stats[pareto_mask]
-    ax.scatter(non_pareto["error_rate"], non_pareto["mean_score"], alpha=0.4, s=80, label="Dominated")
-    ax.scatter(pareto["error_rate"], pareto["mean_score"], s=120, marker="*", label="Pareto-optimal")
-    for _, row in approach_stats.iterrows():
-        ax.annotate(row["approach"], (row["error_rate"], row["mean_score"]),
-                     textcoords="offset points", xytext=(5, 5), fontsize=8)
-    ax.set_xlabel("Error Rate (lower is better)")
-    ax.set_ylabel("Mean Score (higher is better)")
-    ax.set_title("AgentBench: Pareto Frontier (Score vs. Error Rate)")
-    ax.legend()
+
+scorer_rows = df[~df["scorer"].isin(["error", "latency_ms_mean", "token_count_mean"])]
+latency_rows = df[df["scorer"] == "latency_ms_mean"]
+token_rows = df[df["scorer"] == "token_count_mean"]
+
+correctness_by_approach = scorer_rows[scorer_rows["scorer"].str.contains("Correctness", case=False, na=False)].groupby("approach")["score"].mean()
+latency_by_approach = latency_rows.groupby("approach")["score"].mean()
+token_by_approach = token_rows.groupby("approach")["score"].mean()
+
+pareto_df = pd.DataFrame({
+    "correctness": correctness_by_approach,
+    "latency_ms": latency_by_approach,
+    "token_count": token_by_approach,
+}).dropna()
+
+if len(pareto_df) > 1:
+    fig, axes = plt.subplots(1, 2, figsize=(16, 7))
+
+    pareto_mask_lat = is_pareto_optimal(pareto_df["correctness"].values, pareto_df["latency_ms"].values)
+    for i, (idx, row) in enumerate(pareto_df.iterrows()):
+        marker = "*" if pareto_mask_lat[i] else "o"
+        s = 140 if pareto_mask_lat[i] else 70
+        axes[0].scatter(row["latency_ms"], row["correctness"], s=s, marker=marker, zorder=3)
+        axes[0].annotate(idx, (row["latency_ms"], row["correctness"]),
+                          textcoords="offset points", xytext=(5, 5), fontsize=8)
+    axes[0].set_xlabel("Mean Latency (ms) — lower is better")
+    axes[0].set_ylabel("Mean Correctness — higher is better")
+    axes[0].set_title("Pareto: Correctness vs. Latency")
+
+    pareto_mask_tok = is_pareto_optimal(pareto_df["correctness"].values, pareto_df["token_count"].values)
+    for i, (idx, row) in enumerate(pareto_df.iterrows()):
+        marker = "*" if pareto_mask_tok[i] else "o"
+        s = 140 if pareto_mask_tok[i] else 70
+        axes[1].scatter(row["token_count"], row["correctness"], s=s, marker=marker, zorder=3)
+        axes[1].annotate(idx, (row["token_count"], row["correctness"]),
+                          textcoords="offset points", xytext=(5, 5), fontsize=8)
+    axes[1].set_xlabel("Mean Token Count — lower is better")
+    axes[1].set_ylabel("Mean Correctness — higher is better")
+    axes[1].set_title("Pareto: Correctness vs. Tokens")
+
     plt.tight_layout()
     display(fig)
     plt.close(fig)
 else:
-    print("Need results from multiple approaches to plot Pareto frontier.")
+    print("Need latency/token data from multiple approaches. Run E-02 with the updated pipeline.")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### Chart 4: Per-tier correctness breakdown (real data)
+
+# COMMAND ----------
+
+tier_correctness = scorer_rows[
+    scorer_rows["scorer"].str.contains("Correctness", case=False, na=False)
+    & (scorer_rows["tier"] != "all")
+]
+
+if not tier_correctness.empty:
+    tier_pivot = tier_correctness.pivot_table(index="approach", columns="tier", values="score", aggfunc="mean")
+    fig, ax = plt.subplots(figsize=(14, 6))
+    tier_pivot.plot(kind="bar", ax=ax)
+    ax.set_xlabel("Approach")
+    ax.set_ylabel("Mean Correctness")
+    ax.set_title("AgentBench: Correctness by Tier (L1-L4)")
+    ax.legend(title="Tier")
+    plt.tight_layout()
+    display(fig)
+    plt.close(fig)
+else:
+    print("No per-tier correctness data found. Per-tier results require the updated E-02 pipeline.")
 
 # COMMAND ----------
 

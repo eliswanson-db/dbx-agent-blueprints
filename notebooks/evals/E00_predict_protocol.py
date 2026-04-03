@@ -71,7 +71,8 @@ def make_predict_fn(approach_fn, approach_id: str):
     """
 
     @mlflow.trace(name=f"predict_{approach_id}", span_type="CHAIN")
-    def wrapped(question: str) -> dict:
+    def wrapped(inputs) -> dict:
+        question = inputs["question"] if isinstance(inputs, dict) else str(inputs)
         span = mlflow.get_current_active_span()
         if span:
             span.set_attributes({"approach_id": approach_id})
