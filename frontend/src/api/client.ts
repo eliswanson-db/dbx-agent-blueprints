@@ -28,6 +28,7 @@ export type Approach = {
   category?: string;
   description?: string;
   teaching_point?: string;
+  deployed?: boolean;
 };
 
 export type ChatResponse = {
@@ -40,7 +41,7 @@ export type ChatResponse = {
 
 export type BenchmarkJobStatus = {
   job_id: string;
-  status: "queued" | "running" | "completed" | "failed" | "not_implemented";
+  status: "queued" | "running" | "completed" | "failed" | "not_found";
   progress?: number;
   message?: string;
 };

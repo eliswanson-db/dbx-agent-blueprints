@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass
@@ -11,6 +11,7 @@ class Approach:
     teaching_point: str
     eval_focus: list[str]
     notebook_path: str
+    deployed: bool = False
 
 
 APPROACHES: dict[str, Approach] = {
@@ -23,6 +24,7 @@ APPROACHES: dict[str, Approach] = {
         teaching_point="Token cost explosion, context window limits.",
         eval_focus=["Correctness", "RelevanceToQuery", "Safety"],
         notebook_path="notebooks/retrieval/R01_prompt_stuffing.py",
+        deployed=True,
     ),
     "R02_simple_rag": Approach(
         name="R-02: Simple RAG",
@@ -33,6 +35,7 @@ APPROACHES: dict[str, Approach] = {
         teaching_point="Baseline semantic retrieval. Fails on structured data.",
         eval_focus=["Correctness", "RetrievalGroundedness", "RetrievalRelevance", "clinical_precision", "citation_accuracy"],
         notebook_path="notebooks/retrieval/R02_simple_rag.py",
+        deployed=True,
     ),
     "R03_genie_tool": Approach(
         name="R-03: Genie Tool",
@@ -43,6 +46,7 @@ APPROACHES: dict[str, Approach] = {
         teaching_point="Strong on aggregations, weak on unstructured reasoning.",
         eval_focus=["Correctness", "sql_correctness"],
         notebook_path="notebooks/retrieval/R03_genie_tool.py",
+        deployed=True,
     ),
     "R04_genie_plus_rag": Approach(
         name="R-04: Genie + RAG Fusion",
@@ -113,6 +117,7 @@ APPROACHES: dict[str, Approach] = {
         teaching_point="Early tool errors cascade through reasoning chain.",
         eval_focus=["Correctness", "ToolCallCorrectness", "RetrievalGroundedness", "sql_correctness", "clinical_precision"],
         notebook_path="notebooks/agents/A01_react_agent.py",
+        deployed=True,
     ),
     "A02_langgraph_agent": Approach(
         name="A-02: LangGraph Multi-Step",
@@ -143,6 +148,7 @@ APPROACHES: dict[str, Approach] = {
         teaching_point="Fast, cheap, explainable -- but brittle on edges.",
         eval_focus=["Correctness", "ToolCallCorrectness", "RetrievalGroundedness", "sql_correctness", "clinical_precision"],
         notebook_path="notebooks/agents/A04_simple_router.py",
+        deployed=True,
     ),
     "A05_mas_supervisor": Approach(
         name="A-05: MAS Supervisor",

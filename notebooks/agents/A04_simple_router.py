@@ -43,7 +43,7 @@ genie_space_id = dbutils.widgets.get("genie_space_id").strip()
 from langchain_core.messages import HumanMessage, SystemMessage
 
 llm = get_llm()
-PROTOCOL_VS_INDEX = f"{catalog}.{schema}.protocol_amendments_vs_index"
+PROTOCOL_VS_INDEX = f"{catalog}.{schema}.vs_protocols_dense"
 VS_COLUMNS = ["amendment_id", "trial_id", "rationale_text"]
 
 CLASSIFY_PROMPT = """Classify this clinical trial question into exactly one category:
@@ -186,7 +186,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 catalog = dbutils.widgets.get("catalog")
 schema = dbutils.widgets.get("schema")
 genie_space_id = dbutils.widgets.get("genie_space_id").strip()
-PROTOCOL_VS_INDEX = f"{catalog}.{schema}.protocol_amendments_vs_index"
+PROTOCOL_VS_INDEX = f"{catalog}.{schema}.vs_protocols_dense"
 VS_COLUMNS = ["amendment_id", "trial_id", "rationale_text"]
 llm = get_llm()
 

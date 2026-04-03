@@ -11,6 +11,7 @@ sync:
     - backend/**
     - frontend/dist/**
     - agents/**
+    - notebooks/**
 
 targets:
   dev:

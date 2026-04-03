@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import { getEvalDataset } from "@/api/client";
 import type { EvalQuestion } from "@/api/client";
 import { cn } from "@/lib/utils";
@@ -108,9 +108,8 @@ export function EvalDataset() {
                 </tr>
               ) : (
                 data.map((row) => (
-                  <>
+                  <Fragment key={row.question_id}>
                     <tr
-                      key={row.question_id}
                       className="cursor-pointer hover:bg-slate-800/40"
                       onClick={() => setExpandedId(expandedId === row.question_id ? null : row.question_id)}
                     >
@@ -162,7 +161,7 @@ export function EvalDataset() {
                         </td>
                       </tr>
                     )}
-                  </>
+                  </Fragment>
                 ))
               )}
             </tbody>

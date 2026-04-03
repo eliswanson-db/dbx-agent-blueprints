@@ -14,7 +14,7 @@ from langgraph.graph import END, StateGraph
 LLM_ENDPOINT = os.getenv("LLM_ENDPOINT", "databricks-meta-llama-3-3-70b-instruct")
 CATALOG = os.getenv("CATALOG", "agentbench")
 SCHEMA = os.getenv("SCHEMA", "clinical_trials")
-VS_INDEX = f"{CATALOG}.{SCHEMA}.protocol_amendments_vs_index"
+VS_INDEX = f"{CATALOG}.{SCHEMA}.vs_protocols_dense"
 
 lm = dspy.LM(f"databricks/{LLM_ENDPOINT}", temperature=0.1, max_tokens=1024)
 dspy.configure(lm=lm)

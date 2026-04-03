@@ -10,10 +10,7 @@ client = TestClient(api_app)
 
 class TestChatEndpoint:
     @patch("backend.routers.chat.get_workspace_client")
-    @patch("backend.routers.chat.get_endpoint_name")
-    def test_successful_chat(self, mock_ep, mock_gwc):
-        mock_ep.return_value = "agentbench-r01-prompt-stuffing"
-
+    def test_successful_chat(self, mock_gwc):
         mock_w = MagicMock()
         mock_gwc.return_value = mock_w
 
@@ -36,10 +33,7 @@ class TestChatEndpoint:
         assert body["latency_ms"] is not None
         assert body["latency_ms"] > 0
 
-    @patch("backend.routers.chat.get_endpoint_name")
-    def test_unknown_approach_returns_404(self, mock_ep):
-        mock_ep.return_value = None
-
+    def test_unknown_approach_returns_404(self):
         response = client.post("/chat", json={
             "question": "test?",
             "approach": "nonexistent_approach",
@@ -56,9 +50,7 @@ class TestChatEndpoint:
         assert response.status_code == 422
 
     @patch("backend.routers.chat.get_workspace_client")
-    @patch("backend.routers.chat.get_endpoint_name")
-    def test_empty_choices_returns_empty_answer(self, mock_ep, mock_gwc):
-        mock_ep.return_value = "agentbench-r02-simple-rag"
+    def test_empty_choices_returns_empty_answer(self, mock_gwc):
         mock_w = MagicMock()
         mock_gwc.return_value = mock_w
 
@@ -75,9 +67,7 @@ class TestChatEndpoint:
         assert response.json()["answer"] == ""
 
     @patch("backend.routers.chat.get_workspace_client")
-    @patch("backend.routers.chat.get_endpoint_name")
-    def test_context_hint_accepted(self, mock_ep, mock_gwc):
-        mock_ep.return_value = "agentbench-r04-genie-plus-rag"
+    def test_context_hint_accepted(self, mock_gwc):
         mock_w = MagicMock()
         mock_gwc.return_value = mock_w
 
@@ -90,7 +80,15 @@ class TestChatEndpoint:
 
         response = client.post("/chat", json={
             "question": "test?",
-            "approach": "R04_genie_plus_rag",
+            "approach": "R01_prompt_stuffing",
             "context_hint": "Focus on NSCLC trials",
         })
         assert response.status_code == 200
+
+    def test_undeployed_approach_returns_400(self):
+        response = client.post("/chat", json={
+            "question": "test?",
+            "approach": "R04_genie_plus_rag",
+        })
+        assert response.status_code == 400
+        assert "not deployed" in response.json()["detail"]

@@ -248,12 +248,28 @@ print("Takeaway: always write explicit error rows and use null-aware aggregation
 # COMMAND ----------
 
 import sys, os
-_nb_dir = os.path.dirname(os.path.abspath(__file__)) if "__file__" in dir() else os.getcwd()
-_bundle_root = os.path.normpath(os.path.join(_nb_dir, "..", ".."))
-if _bundle_root not in sys.path:
-    sys.path.insert(0, _bundle_root)
-
-from backend.models.approach import APPROACHES
+try:
+    _nb_dir = os.path.dirname(os.path.abspath(__file__)) if "__file__" in dir() else os.getcwd()
+    _bundle_root = os.path.normpath(os.path.join(_nb_dir, "..", ".."))
+    if _bundle_root not in sys.path:
+        sys.path.insert(0, _bundle_root)
+    from backend.models.approach import APPROACHES
+except ImportError:
+    from dataclasses import dataclass
+    @dataclass
+    class _Approach:
+        name: str; short_id: str; category: str; endpoint_name: str
+    APPROACHES = {
+        f"{a[1]}_{a[2]}": _Approach(name=a[0], short_id=a[1], category=a[3], endpoint_name=a[4])
+        for a in [
+            ("R-01: Prompt Stuffing",     "R01", "prompt_stuffing",     "retrieval", "agentbench-r01-prompt-stuffing"),
+            ("R-02: Simple RAG",          "R02", "simple_rag",          "retrieval", "agentbench-r02-simple-rag"),
+            ("R-03: Genie Tool",          "R03", "genie_tool",          "retrieval", "agentbench-r03-genie-tool"),
+            ("A-01: ReAct Agent",         "A01", "react_agent",         "agent",     "agentbench-a01-react-agent"),
+            ("A-04: Simple Router",       "A04", "simple_router",       "agent",     "agentbench-a04-simple-router"),
+        ]
+    }
+    print("WARNING: Could not import backend.models.approach; using inline fallback (deployed approaches only).")
 
 eval_rows = load_eval_dataset(catalog, schema)
 eval_data = []

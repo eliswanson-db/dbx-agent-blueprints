@@ -2,7 +2,7 @@
 # MAGIC %md
 # MAGIC # R-02: Simple RAG
 # MAGIC
-# MAGIC Embed the user question, run similarity search against **`protocol_amendments_vs_index`** (protocol amendment rationale chunks in `{catalog}.{schema}`), and stuff the top-k chunks into the prompt for a single completion. This is the baseline semantic retrieval path on unstructured protocol narrative.
+# MAGIC Embed the user question, run similarity search against **`vs_protocols_dense`** (protocol amendment rationale chunks in `{catalog}.{schema}`), and stuff the top-k chunks into the prompt for a single completion. This is the baseline semantic retrieval path on unstructured protocol narrative.
 # MAGIC
 # MAGIC **Teaching Point:** Dense retrieval is strong for "what does the protocol say?" but weak when the answer lives in structured joins, exact numeric filters, or eligibility logic spread across tables—not in the chunked text.
 # MAGIC
@@ -38,7 +38,7 @@ schema = dbutils.widgets.get("schema")
 
 # COMMAND ----------
 
-PROTOCOL_VS_INDEX = f"{catalog}.{schema}.protocol_amendments_vs_index"
+PROTOCOL_VS_INDEX = f"{catalog}.{schema}.vs_protocols_dense"
 VS_COLUMNS = ["amendment_id", "trial_id", "rationale_text"]
 TOP_K = 5
 
@@ -182,7 +182,7 @@ from mlflow.genai.scorers import (
 
 catalog = dbutils.widgets.get("catalog")
 schema = dbutils.widgets.get("schema")
-PROTOCOL_VS_INDEX = f"{catalog}.{schema}.protocol_amendments_vs_index"
+PROTOCOL_VS_INDEX = f"{catalog}.{schema}.vs_protocols_dense"
 VS_COLUMNS = ["amendment_id", "trial_id", "rationale_text"]
 TOP_K = 5
 

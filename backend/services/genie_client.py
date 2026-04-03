@@ -9,40 +9,51 @@ logger = logging.getLogger(__name__)
 def ask_genie(space_id: str, question: str, timeout_seconds: int = 60) -> dict:
     """Send a question to a Genie space and poll for the response.
 
-    Returns dict with 'status' ('COMPLETED'|'FAILED'|'TIMEOUT') and 'result'.
+    Returns dict with 'status', 'answer', 'sql', 'result_table'.
     """
     w = get_workspace_client()
 
-    conversation = w.genie.create_conversation(space_id=space_id)
-    message = w.genie.create_message(
-        space_id=space_id,
-        conversation_id=conversation.conversation_id,
-        content=question,
-    )
+    conv = w.genie.start_conversation(space_id=space_id, content=question)
+    conversation_id = conv.conversation_id
+    message_id = conv.message_id
 
-    msg_id = message.message_id
-    start = time.time()
-    while time.time() - start < timeout_seconds:
-        result = w.genie.get_message(
+    deadline = time.time() + timeout_seconds
+    msg = None
+    while time.time() < deadline:
+        msg = w.genie.get_message(
             space_id=space_id,
-            conversation_id=conversation.conversation_id,
-            message_id=msg_id,
+            conversation_id=conversation_id,
+            message_id=message_id,
         )
-        if result.status in ("COMPLETED", "FAILED"):
-            return {"status": result.status, "result": result}
+        if msg.status in ("COMPLETED", "FAILED"):
+            break
         time.sleep(2)
 
-    return {"status": "TIMEOUT"}
+    if msg is None or msg.status != "COMPLETED":
+        status = getattr(msg, "status", "TIMEOUT") if msg else "TIMEOUT"
+        error = getattr(msg, "error", "unknown") if msg else "timeout"
+        return {"status": status, "answer": f"Genie {status}: {error}", "sql": None, "result_table": None}
+
+    return {"status": "COMPLETED", **_parse_genie_message(msg)}
+
+
+def _parse_genie_message(msg) -> dict:
+    """Extract answer text, SQL, and result table from Genie message attachments."""
+    answer_text = ""
+    sql_text = None
+    result_rows = None
+    for attachment in (msg.attachments or []):
+        if hasattr(attachment, "text") and attachment.text:
+            answer_text += attachment.text.content or ""
+        if hasattr(attachment, "query") and attachment.query:
+            sql_text = attachment.query.query
+            if hasattr(attachment.query, "result") and attachment.query.result:
+                result_rows = attachment.query.result
+    return {"answer": answer_text, "sql": sql_text, "result_table": result_rows}
 
 
 def extract_genie_answer(genie_result: dict) -> Optional[str]:
-    """Extract the text answer from a Genie API response."""
+    """Extract the text answer from ask_genie() output."""
     if genie_result.get("status") != "COMPLETED":
         return None
-    # TODO: Parse the full Genie response structure (SQL, result table, narrative)
-    result = genie_result.get("result")
-    if result and hasattr(result, "attachments"):
-        for att in result.attachments or []:
-            if hasattr(att, "text") and att.text:
-                return att.text.content
-    return str(result)
+    return genie_result.get("answer") or None

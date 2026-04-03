@@ -45,7 +45,7 @@ from langgraph.graph import END, StateGraph
 mlflow.langchain.autolog()
 
 llm = get_llm()
-PROTOCOL_VS_INDEX = f"{catalog}.{schema}.protocol_amendments_vs_index"
+PROTOCOL_VS_INDEX = f"{catalog}.{schema}.vs_protocols_dense"
 
 
 class AgentState(TypedDict):
@@ -205,7 +205,7 @@ from langgraph.graph import END, StateGraph
 catalog = dbutils.widgets.get("catalog")
 schema = dbutils.widgets.get("schema")
 llm = get_llm()
-PROTOCOL_VS_INDEX = f"{catalog}.{schema}.protocol_amendments_vs_index"
+PROTOCOL_VS_INDEX = f"{catalog}.{schema}.vs_protocols_dense"
 
 class AgentState(TypedDict):
     question: str

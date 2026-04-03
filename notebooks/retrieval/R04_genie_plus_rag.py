@@ -42,7 +42,7 @@ genie_space_id = dbutils.widgets.get("genie_space_id").strip()
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
-PROTOCOL_VS_INDEX = f"{catalog}.{schema}.protocol_amendments_vs_index"
+PROTOCOL_VS_INDEX = f"{catalog}.{schema}.vs_protocols_dense"
 VS_COLUMNS = ["amendment_id", "trial_id", "rationale_text"]
 TOP_K = 5
 
@@ -163,7 +163,7 @@ catalog = dbutils.widgets.get("catalog")
 schema = dbutils.widgets.get("schema")
 genie_space_id = dbutils.widgets.get("genie_space_id").strip()
 
-PROTOCOL_VS_INDEX = f"{catalog}.{schema}.protocol_amendments_vs_index"
+PROTOCOL_VS_INDEX = f"{catalog}.{schema}.vs_protocols_dense"
 VS_COLUMNS = ["amendment_id", "trial_id", "rationale_text"]
 TOP_K = 5
 llm = get_llm()

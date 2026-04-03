@@ -5,7 +5,7 @@ resources:
       tasks:
         - task_key: data_generation
           notebook_task:
-            notebook_path: ../notebooks/00_setup/00_data_generation.py
+            notebook_path: notebooks/00_setup/00_data_generation.py
             base_parameters:
               catalog: ${var.catalog}
               schema: ${var.schema}
@@ -19,7 +19,7 @@ resources:
           depends_on:
             - task_key: data_generation
           notebook_task:
-            notebook_path: ../notebooks/00_setup/01_vector_indexes.py
+            notebook_path: notebooks/00_setup/01_vector_indexes.py
             base_parameters:
               catalog: ${var.catalog}
               schema: ${var.schema}
@@ -33,7 +33,7 @@ resources:
           depends_on:
             - task_key: data_generation
           notebook_task:
-            notebook_path: ../notebooks/00_setup/02_genie_spaces.py
+            notebook_path: notebooks/00_setup/02_genie_spaces.py
             base_parameters:
               catalog: ${var.catalog}
               schema: ${var.schema}
@@ -48,7 +48,7 @@ resources:
           depends_on:
             - task_key: data_generation
           notebook_task:
-            notebook_path: ../notebooks/00_setup/03_uc_functions.py
+            notebook_path: notebooks/00_setup/03_uc_functions.py
             base_parameters:
               catalog: ${var.catalog}
               schema: ${var.schema}
@@ -62,7 +62,7 @@ resources:
           depends_on:
             - task_key: data_generation
           notebook_task:
-            notebook_path: ../notebooks/00_setup/04_eval_dataset.py
+            notebook_path: notebooks/00_setup/04_eval_dataset.py
             base_parameters:
               catalog: ${var.catalog}
               schema: ${var.schema}
@@ -78,7 +78,7 @@ resources:
             - task_key: uc_functions
             - task_key: genie_spaces
           notebook_task:
-            notebook_path: ../notebooks/00_setup/05_grant_permissions.py
+            notebook_path: notebooks/00_setup/05_grant_permissions.py
             base_parameters:
               catalog: ${var.catalog}
               schema: ${var.schema}
@@ -93,7 +93,7 @@ resources:
       tasks:
         - task_key: deploy_endpoints
           notebook_task:
-            notebook_path: ../notebooks/00_setup/06_deploy_endpoints.py
+            notebook_path: notebooks/00_setup/06_deploy_endpoints.py
             base_parameters:
               catalog: ${var.catalog}
               schema: ${var.schema}
@@ -110,7 +110,7 @@ resources:
       tasks:
         - task_key: run_benchmark
           notebook_task:
-            notebook_path: ../notebooks/evals/E02_run_full_benchmark.py
+            notebook_path: notebooks/evals/E02_run_full_benchmark.py
             base_parameters:
               catalog: ${var.catalog}
               schema: ${var.schema}
@@ -127,7 +127,7 @@ resources:
       tasks:
         - task_key: run_quick_test
           notebook_task:
-            notebook_path: ../notebooks/evals/E02_run_full_benchmark.py
+            notebook_path: notebooks/evals/E02_run_full_benchmark.py
             base_parameters:
               catalog: ${var.catalog}
               schema: ${var.schema}
