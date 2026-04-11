@@ -12,6 +12,8 @@ class Approach:
     eval_focus: list[str]
     notebook_path: str
     deployed: bool = False
+    deploy_module: str | None = None  # Python import path for packaged ChatAgent (06_deploy_endpoints)
+    pip_extra: list[str] = field(default_factory=list)
 
 
 APPROACHES: dict[str, Approach] = {
@@ -25,6 +27,8 @@ APPROACHES: dict[str, Approach] = {
         eval_focus=["Correctness", "RelevanceToQuery", "Safety"],
         notebook_path="notebooks/retrieval/R01_prompt_stuffing.py",
         deployed=True,
+        deploy_module="agents.retrieval.r01_prompt_stuffing",
+        pip_extra=["databricks-langchain", "langchain-core"],
     ),
     "R02_simple_rag": Approach(
         name="R-02: Simple RAG",
@@ -36,6 +40,8 @@ APPROACHES: dict[str, Approach] = {
         eval_focus=["Correctness", "RetrievalGroundedness", "RetrievalRelevance", "clinical_precision", "citation_accuracy"],
         notebook_path="notebooks/retrieval/R02_simple_rag.py",
         deployed=True,
+        deploy_module="agents.retrieval.r02_simple_rag",
+        pip_extra=["databricks-langchain", "langchain-core", "databricks-vectorsearch"],
     ),
     "R03_genie_tool": Approach(
         name="R-03: Genie Tool",
@@ -47,6 +53,8 @@ APPROACHES: dict[str, Approach] = {
         eval_focus=["Correctness", "sql_correctness"],
         notebook_path="notebooks/retrieval/R03_genie_tool.py",
         deployed=True,
+        deploy_module="agents.retrieval.r03_genie_tool",
+        pip_extra=[],
     ),
     "R04_genie_plus_rag": Approach(
         name="R-04: Genie + RAG Fusion",
@@ -118,6 +126,8 @@ APPROACHES: dict[str, Approach] = {
         eval_focus=["Correctness", "ToolCallCorrectness", "RetrievalGroundedness", "sql_correctness", "clinical_precision"],
         notebook_path="notebooks/agents/A01_react_agent.py",
         deployed=True,
+        deploy_module="agents.react_agent.agent",
+        pip_extra=["databricks-langchain", "langchain-core", "langgraph"],
     ),
     "A02_langgraph_agent": Approach(
         name="A-02: LangGraph Multi-Step",
@@ -128,6 +138,9 @@ APPROACHES: dict[str, Approach] = {
         teaching_point="State is explicit and debuggable.",
         eval_focus=["Correctness", "ToolCallCorrectness", "RetrievalGroundedness", "sql_correctness", "clinical_precision"],
         notebook_path="notebooks/agents/A02_langgraph_agent.py",
+        deployed=True,
+        deploy_module="agents.langgraph_agent.agent",
+        pip_extra=["databricks-langchain", "langchain-core", "langgraph", "databricks-vectorsearch"],
     ),
     "A03_dspy_agent": Approach(
         name="A-03: DSPy Optimized",
@@ -138,6 +151,9 @@ APPROACHES: dict[str, Approach] = {
         teaching_point="Prompts as optimizable parameters.",
         eval_focus=["Correctness", "ToolCallCorrectness", "RetrievalGroundedness", "sql_correctness", "clinical_precision"],
         notebook_path="notebooks/agents/A03_dspy_agent.py",
+        deployed=True,
+        deploy_module="agents.dspy_agent.agent",
+        pip_extra=["databricks-langchain", "langchain-core", "databricks-vectorsearch", "dspy-ai"],
     ),
     "A04_simple_router": Approach(
         name="A-04: Simple Router",
@@ -149,6 +165,8 @@ APPROACHES: dict[str, Approach] = {
         eval_focus=["Correctness", "ToolCallCorrectness", "RetrievalGroundedness", "sql_correctness", "clinical_precision"],
         notebook_path="notebooks/agents/A04_simple_router.py",
         deployed=True,
+        deploy_module="agents.simple_router.agent",
+        pip_extra=["databricks-langchain", "langchain-core", "databricks-vectorsearch"],
     ),
     "A05_mas_supervisor": Approach(
         name="A-05: MAS Supervisor",
@@ -169,6 +187,9 @@ APPROACHES: dict[str, Approach] = {
         teaching_point="Explicit plans are auditable. Critics add quality gates.",
         eval_focus=["Correctness", "ToolCallCorrectness", "RetrievalGroundedness", "sql_correctness", "clinical_precision"],
         notebook_path="notebooks/agents/A06_planner_executor.py",
+        deployed=True,
+        deploy_module="agents.planner_executor.agent",
+        pip_extra=["databricks-langchain", "langchain-core", "langgraph", "databricks-vectorsearch"],
     ),
     "A07_langgraph_dspy_hybrid": Approach(
         name="A-07: LangGraph + DSPy Hybrid",
@@ -179,5 +200,21 @@ APPROACHES: dict[str, Approach] = {
         teaching_point="Highest-effort, highest-quality. Frameworks are complementary.",
         eval_focus=["Correctness", "ToolCallCorrectness", "RetrievalGroundedness", "sql_correctness", "clinical_precision", "citation_accuracy"],
         notebook_path="notebooks/agents/A07_langgraph_dspy_hybrid.py",
+        deployed=True,
+        deploy_module="agents.langgraph_dspy_hybrid.agent",
+        pip_extra=["databricks-langchain", "langchain-core", "langgraph", "databricks-vectorsearch", "dspy-ai"],
     ),
 }
+
+
+def deploy_specs() -> dict[str, dict]:
+    """short_id -> {module, endpoint_name, pip_extra} for serving deployment."""
+    out: dict[str, dict] = {}
+    for a in APPROACHES.values():
+        if a.deploy_module:
+            out[a.short_id] = {
+                "module": a.deploy_module,
+                "endpoint_name": a.endpoint_name,
+                "pip_extra": list(a.pip_extra),
+            }
+    return out

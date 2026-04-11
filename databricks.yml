@@ -8,17 +8,27 @@ include:
 
 sync:
   include:
+    - app.yaml
+    - requirements.txt
+    - pyproject.toml
     - backend/**
     - frontend/dist/**
     - agents/**
     - notebooks/**
+    - metagen_pipeline/**
+    - configurations/**
 
 targets:
   dev:
     mode: development
     default: true
     workspace:
-      host: https://e2-demo-field-eng.cloud.databricks.com/
+      host: https://fe-vm-vdm-classic-q6xfh3.cloud.databricks.com/
+    # Catalog/schema in jobs (notebook base_parameters) resolve at DEPLOY time only.
+    # `databricks bundle run --var catalog=...` does NOT change them — see bundle variables docs.
+    # Use targets.dev.variables and/or: bundle deploy -t dev --var catalog=YOUR_CATALOG
+    variables:
+      catalog: eswanson_demo
 
   prod:
     mode: production

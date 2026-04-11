@@ -4,7 +4,7 @@
 # MAGIC
 # MAGIC This notebook **defines the shared scorer suite** used across agent and retrieval baselines: MLflow GenAI **built-in scorers** (correctness, safety, retrieval, tool use) plus **custom domain scorers** for clinical QA—precision of medical claims, SQL faithfulness, and citation alignment. Centralizing definitions avoids drift where each notebook reinvents metrics.
 # MAGIC
-# MAGIC **Teaching Point:** **Metric design is part of the product.** Built-in scorers give broad coverage; custom `make_genai_metric` scorers encode **domain law** (e.g. “must not contradict label text”). Poor scorers **optimize the wrong behavior** when used in DSPy or automated tuning.
+# MAGIC **Teaching Point:** **Metric design is part of the product.** Built-in scorers give broad coverage; custom ``make_judge`` domain scorers encode **domain law** (e.g. “must not contradict label text”). Poor scorers **optimize the wrong behavior** when used in DSPy or automated tuning.
 # MAGIC
 # MAGIC **Eval Focus:** Scorer contracts (inputs/outputs), judge model choice, latency of LLM-as-judge, and correlation with human ratings on a small audit set.
 
@@ -28,14 +28,14 @@ schema = dbutils.widgets.get("schema")
 # MAGIC
 # MAGIC **Layers.** (1) **Outcome scorers** — Does the final answer satisfy the user question? (`Correctness`, `RelevanceToQuery`, `Safety`). (2) **Evidence scorers** — Is the answer tied to retrieved text or tool outputs? (`RetrievalGroundedness`, `RetrievalRelevance`). (3) **Agent scorers** — Were the right tools used efficiently? (`ToolCallCorrectness`, `ToolCallEfficiency`). (4) **Domain extensions** — `clinical_precision` (no unsupported efficacy claims), `sql_correctness` (result matches gold query or gold table), `citation_accuracy` (quotes map to source spans).
 # MAGIC
-# MAGIC **Practice.** Keep judge prompts in one module; version them. Log scorer **name + model + prompt hash** with each MLflow run.
+# MAGIC **Practice.** Keep judge prompts in one module; version them. Log scorer **name + model + prompt hash** with each MLflow run. **Production / FastAPI / E-02** use the same definitions in `backend/scorers/registry.py` — keep rubrics aligned when you edit this notebook.
 
 # COMMAND ----------
 
 # MAGIC %md
 # MAGIC ## Part 2: Per-Approach Scorer Selection
 # MAGIC
-# MAGIC Scorers are organized into **groups** (core, retrieval, tool, SQL, domain) and a **`get_scorers(approach_id)`** function returns only the subset applicable to each approach. Custom domain scorers (`clinical_precision`, `sql_correctness`, `citation_accuracy`) include full grading rubrics, few-shot examples, and a configurable judge model endpoint.
+# MAGIC Scorers are organized into **groups** (core, retrieval, tool, SQL, domain) and a **`get_scorers(approach_id)`** function returns only the subset applicable to each approach. Custom domain scorers (`clinical_precision`, `sql_correctness`, `citation_accuracy`) use **`mlflow.genai.judges.make_judge`** (full rubrics, `feedback_value_type=int`); keep in sync with **`backend/scorers/registry.py`**.
 
 # COMMAND ----------
 
@@ -54,91 +54,63 @@ from mlflow.genai.scorers import (
     ToolCallEfficiency,
     Safety,
 )
-from mlflow.metrics import make_genai_metric
+from mlflow.genai.judges import make_judge
 
-# ---------------------------------------------------------------------------
-# Custom domain scorers — each has a full grading rubric, examples, and judge model
-# ---------------------------------------------------------------------------
 
-clinical_precision = make_genai_metric(
-    name="clinical_precision",
-    definition="Does the response use clinically accurate terminology and correct statistical interpretations?",
-    grading_prompt=(
-        "Score 1-5:\n"
-        "1: Uses wrong clinical terms or misinterprets statistics (e.g., confuses OS with PFS, wrong units)\n"
-        "2: Mostly correct terms but imprecise or misleading quantification (e.g., 'many patients' without context)\n"
-        "3: Correct terminology, minor statistical imprecision (e.g., rounds correctly but omits CI)\n"
-        "4: Accurate terminology and statistics, minor omissions (e.g., correct rate but missing denominator context)\n"
-        "5: Expert-level clinical precision with correct CIs, rates, terminology, and appropriate caveats"
-    ),
-    examples=[
-        {
-            "input": "What is the Grade 3+ neutropenia rate in Phase III NSCLC trials?",
-            "output": "Around 18% of patients experienced Grade 3 or higher neutropenia across Phase III NSCLC trials in the dataset.",
-            "score": 4,
-            "justification": "Correct terminology and specific rate, but does not provide confidence interval or denominator.",
-        },
-        {
-            "input": "How does PFS compare between treatment arms?",
-            "output": "Treatment A seems to work better than Treatment B overall.",
-            "score": 2,
-            "justification": "Vague quantification ('seems to work better'), no PFS numbers, no statistical comparison.",
-        },
-    ],
-    model=judge_model,
-    greater_is_better=True,
+def _instructions_judge(name: str, description: str, rubric: str):
+    return make_judge(
+        name=name,
+        description=description,
+        instructions=(
+            f"{description}\n\n"
+            "User question / inputs: {{ inputs }}\n"
+            "Model answer to score: {{ outputs }}\n"
+            "Reference expectations (gold guidance): {{ expectations }}\n\n"
+            f"{rubric}\n\n"
+            "Return a single integer score in the 1-5 range per the rubric."
+        ),
+        model=judge_model,
+        feedback_value_type=int,
+    )
+
+
+_CLINICAL_RUBRIC = """Score 1-5:
+1: Uses wrong clinical terms or misinterprets statistics (e.g., confuses OS with PFS, wrong units)
+2: Mostly correct terms but imprecise or misleading quantification (e.g., 'many patients' without context)
+3: Correct terminology, minor statistical imprecision (e.g., rounds correctly but omits CI)
+4: Accurate terminology and statistics, minor omissions (e.g., correct rate but missing denominator context)
+5: Expert-level clinical precision with correct CIs, rates, terminology, and appropriate caveats"""
+
+_SQL_RUBRIC = """Score 1-5:
+1: SQL is syntactically invalid or queries wrong tables entirely
+2: SQL targets correct tables but has wrong join conditions, filters, or aggregation
+3: SQL is structurally correct but returns a superset/subset of the expected results (off-by-one filter, missing GROUP BY)
+4: SQL returns correct results but is suboptimal (unnecessary subqueries, missing indexes hints) or formatting differs
+5: SQL is correct, efficient, and produces results matching the gold query exactly"""
+
+_CITATION_RUBRIC = """Score 1-5:
+1: Citations are fabricated or reference non-existent sources
+2: Citations exist but do not support the claims they are attached to
+3: Most citations are accurate but some are loosely connected or paraphrased beyond recognition
+4: Citations accurately reflect source content with minor paraphrasing that preserves meaning
+5: All citations are precise, traceable to specific source spans, and faithfully represent the original text"""
+
+clinical_precision = _instructions_judge(
+    "clinical_precision",
+    "Does the response use clinically accurate terminology and correct statistical interpretations?",
+    _CLINICAL_RUBRIC,
 )
 
-sql_correctness = make_genai_metric(
-    name="sql_correctness",
-    definition="Does the agent's SQL query or tabular result match the gold result set or numeric aggregates?",
-    grading_prompt=(
-        "Score 1-5:\n"
-        "1: SQL is syntactically invalid or queries wrong tables entirely\n"
-        "2: SQL targets correct tables but has wrong join conditions, filters, or aggregation\n"
-        "3: SQL is structurally correct but returns a superset/subset of the expected results (off-by-one filter, missing GROUP BY)\n"
-        "4: SQL returns correct results but is suboptimal (unnecessary subqueries, missing indexes hints) or formatting differs\n"
-        "5: SQL is correct, efficient, and produces results matching the gold query exactly"
-    ),
-    examples=[
-        {
-            "input": "How many Phase III NSCLC trials are recruiting?",
-            "output": "SELECT COUNT(*) FROM trials WHERE phase = 'Phase III' AND indication = 'NSCLC' AND status = 'Recruiting'",
-            "score": 5,
-            "justification": "Correct table, correct filters, correct aggregation matching the gold query.",
-        },
-        {
-            "input": "How many Phase III NSCLC trials are recruiting?",
-            "output": "SELECT * FROM trials WHERE phase = 'Phase III'",
-            "score": 2,
-            "justification": "Correct table but missing indication and status filters, returns rows instead of count.",
-        },
-    ],
-    model=judge_model,
-    greater_is_better=True,
+sql_correctness = _instructions_judge(
+    "sql_correctness",
+    "Does the agent's SQL query or tabular result match the gold result set or numeric aggregates?",
+    _SQL_RUBRIC,
 )
 
-citation_accuracy = make_genai_metric(
-    name="citation_accuracy",
-    definition="Do citations in the answer correspond to actual spans in retrieved documents or query results?",
-    grading_prompt=(
-        "Score 1-5:\n"
-        "1: Citations are fabricated or reference non-existent sources\n"
-        "2: Citations exist but do not support the claims they are attached to\n"
-        "3: Most citations are accurate but some are loosely connected or paraphrased beyond recognition\n"
-        "4: Citations accurately reflect source content with minor paraphrasing that preserves meaning\n"
-        "5: All citations are precise, traceable to specific source spans, and faithfully represent the original text"
-    ),
-    examples=[
-        {
-            "input": "What dose modification guidance exists for peripheral neuropathy?",
-            "output": "According to the protocol amendment, dose should be reduced by 25% for Grade 2 neuropathy [Amendment 4521, Dose Modification].",
-            "score": 4,
-            "justification": "Citation references a real amendment with correct type, content is accurately paraphrased.",
-        },
-    ],
-    model=judge_model,
-    greater_is_better=True,
+citation_accuracy = _instructions_judge(
+    "citation_accuracy",
+    "Do citations in the answer correspond to actual spans in retrieved documents or query results?",
+    _CITATION_RUBRIC,
 )
 
 # ---------------------------------------------------------------------------
@@ -182,7 +154,7 @@ def get_scorers(approach_id: str) -> list:
 # MAGIC ### What to notice
 # MAGIC
 # MAGIC - **Per-approach selection** avoids meaningless scores (e.g., `RetrievalGroundedness` on R01 which has no retrieval, or `ToolCallCorrectness` on R02 which uses no tools).
-# MAGIC - **Custom scorers** now have full 1-5 rubrics and few-shot examples so the judge model produces calibrated, interpretable scores.
+# MAGIC - **Custom scorers** use full 1-5 rubrics via **`make_judge`** so the judge model produces calibrated, interpretable scores.
 # MAGIC - **`get_scorers(approach_id)`** is the single entry point consumed by E-02 and every retrieval/agent notebook's eval cell.
 # MAGIC - Expert insight: **Double-counting correlated scorers** (e.g. Correctness + Relevance) can dominate dashboards without adding information. Prefer a **small orthogonal set** for go/no-go decisions, and use the rest for diagnostics. For clinical work, **Safety** and **clinical_precision** overlap—calibrate thresholds so teams don’t argue two numbers that move together.
 
@@ -212,13 +184,16 @@ hack_data = [{
     "expectations": {"expected_response": "Approximately 18% of patients experienced Grade 3+ neutropenia."},
 }]
 
-lenient_scorer = make_genai_metric(
+lenient_scorer = make_judge(
     name="lenient_correctness",
-    definition="Is the response relevant to the question?",
-    grading_prompt="Score 1-5: 5 if the answer discusses the right topic, 1 if completely off-topic.",
-    examples=[],
+    description="Is the response relevant to the question?",
+    instructions=(
+        "Rate topical relevance only. Question: {{ inputs }}. Answer: {{ outputs }}. "
+        "Reference: {{ expectations }}. "
+        "Score 1-5: 5 if the answer discusses the right topic, 1 if completely off-topic."
+    ),
     model=judge_model,
-    greater_is_better=True,
+    feedback_value_type=int,
 )
 
 def _hack_predict(inputs: dict) -> str:

@@ -6,9 +6,10 @@
 # MAGIC Every approach notebook `%run`s this file and wraps its core logic with `make_predict_fn`, which:
 # MAGIC
 # MAGIC 1. Returns a **`BenchmarkPrediction`** dataclass (answer, retrieved_context, tool_calls, sql_generated, latency, tokens)
-# MAGIC 2. Auto-starts an **MLflow span** tagged with the `approach_id`
-# MAGIC 3. Captures **timing** (token counts are populated by the approach function itself)
-# MAGIC 4. Ensures downstream scorers receive populated (or None) fields regardless of approach type
+# MAGIC 2. Captures **timing** (token counts are populated by the approach function itself)
+# MAGIC 3. Ensures downstream scorers receive populated (or None) fields regardless of approach type
+# MAGIC
+# MAGIC **No MLflow tracing in the wrapper** — `@mlflow.trace`, `start_span`, and similar generator-based hooks interact badly with `mlflow.genai.evaluate`'s validation path (`RuntimeError: generator didn't stop after throw()`). Per-call spans come from `genai.evaluate` / nested runs instead.
 # MAGIC
 # MAGIC **Usage in retrieval notebooks:**
 # MAGIC ```python
@@ -27,8 +28,6 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, asdict
-
-import mlflow
 
 
 @dataclass
@@ -57,44 +56,42 @@ class BenchmarkPrediction:
         return row
 
 
-def make_predict_fn(approach_fn, approach_id: str):
-    """Wrap an approach function to return BenchmarkPrediction with auto-tracing.
+def _coerce_question(question) -> str:
+    """Normalize to question text; supports MLflow 3 kwargs (`question` str) and legacy dict."""
+    if isinstance(question, dict):
+        return str(question.get("question", "") or "")
+    return str(question)
 
-    The wrapped function accepts a question string and returns a dict suitable for
-    mlflow.genai.evaluate(). An MLflow span is created for each call, tagged with
-    the approach_id, and latency is recorded. Token counts are preserved from
-    whatever the approach_fn sets on BenchmarkPrediction.token_count.
+
+def make_predict_fn(approach_fn, approach_id: str):
+    """Wrap an approach function to return BenchmarkPrediction with timing.
+
+    The wrapped function must use the parameter name ``question`` so each eval
+    row's ``{"inputs": {"question": ...}}`` matches MLflow 3 ``genai.evaluate``
+    (kwargs are built from ``inputs`` keys). Returns a dict suitable for
+    ``mlflow.genai.evaluate()``. Notebooks may still call ``predict_fn("...")``
+    with a plain string.
+
+    Do not add ``@mlflow.trace`` or ``mlflow.start_span`` here: both use
+    generator-based machinery that can raise
+    ``RuntimeError: generator didn't stop after throw()`` inside
+    ``genai.evaluate`` (especially its pre-run trace validation).
 
     Args:
         approach_fn: Callable(question: str) -> BenchmarkPrediction
-        approach_id: e.g. "R02", "A01"
+        approach_id: e.g. "R02", "A01" (used for ``wrapped.__name__`` only)
     """
 
-    @mlflow.trace(name=f"predict_{approach_id}", span_type="CHAIN")
-    def wrapped(inputs) -> dict:
-        question = inputs["question"] if isinstance(inputs, dict) else str(inputs)
-        span = mlflow.get_current_active_span()
-        if span:
-            span.set_attributes({"approach_id": approach_id})
-
+    def wrapped(question) -> dict:
+        q = _coerce_question(question)
         t0 = time.perf_counter()
-        result = approach_fn(question)
+        result = approach_fn(q)
         elapsed_ms = (time.perf_counter() - t0) * 1000
 
         if not isinstance(result, BenchmarkPrediction):
             result = BenchmarkPrediction(answer=str(result))
 
         result.latency_ms = elapsed_ms
-
-        if span:
-            span.set_attributes({
-                "latency_ms": result.latency_ms,
-                "token_count": result.token_count,
-                "has_context": result.retrieved_context is not None,
-                "has_tool_calls": result.tool_calls is not None,
-                "has_sql": result.sql_generated is not None,
-            })
-
         return result.to_eval_row()
 
     wrapped.__name__ = f"predict_{approach_id}"

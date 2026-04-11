@@ -32,7 +32,7 @@ The notebook stub already exists with **six** sections. Flesh out each with runn
 
 ### 2. Configure Genie Space
 
-- Reference **`notebooks/00_setup/02_genie_spaces.py`** for the full UI + API setup pattern.
+- Reference **`metagen_pipeline/`** (dbxmetagen integration 01–05) and **`notebooks/00_setup/07_persist_genie_config.py`** for programmatic space build + `genie_config` persistence; use the Genie UI only for ad-hoc tweaks or a second space (e.g. operations).
 - **Verify** Genie API access with the target **`space_id`** (start conversation, poll to completion, assert structured response).
 - Add **all 20+ example SQL queries** documented for the space as **Instructions** (or equivalent space configuration) so Genie behavior is reproducible across workspaces.
 

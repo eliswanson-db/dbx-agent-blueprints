@@ -13,6 +13,7 @@ import {
 } from "recharts";
 import {
   fetchApproaches,
+  fetchMlflowConfig,
   getBenchmarkResults,
   getBenchmarkStatus,
   getEvalScores,
@@ -180,6 +181,11 @@ function RunBenchmarkPanel() {
 export function Benchmark() {
   const [heatmapScorer, setHeatmapScorer] = useState("Correctness");
 
+  const { data: mlflowCfg } = useQuery({
+    queryKey: ["mlflow-config"],
+    queryFn: fetchMlflowConfig,
+  });
+
   const { data: benchmarkRows = [], isLoading: loadingBench } = useQuery({
     queryKey: ["benchmark-results"],
     queryFn: () => getBenchmarkResults(),
@@ -199,13 +205,38 @@ export function Benchmark() {
 
   const loading = loadingBench || loadingScores;
 
+  const tierRows = allRows.filter(
+    (r) =>
+      r.tier &&
+      r.tier !== "all" &&
+      ["L1", "L2", "L3", "L4"].includes(r.tier) &&
+      !String(r.scorer).toLowerCase().includes("latency") &&
+      !String(r.scorer).toLowerCase().includes("token"),
+  );
+
   return (
     <div className="space-y-8">
       <div>
         <h2 className="text-2xl font-bold text-white">Benchmark Dashboard</h2>
         <p className="mt-1 text-slate-400">
-          Compare approaches across quality, latency, and cost.
+          Compare approaches across MLflow GenAI scorers (per-approach subsets from E-01), latency, and tokens.{" "}
+          <strong className="font-medium text-slate-300">Correctness</strong> measures answer quality vs expectations;{" "}
+          <strong className="font-medium text-slate-300">RetrievalGroundedness</strong> checks evidence use where retrieval applies.
         </p>
+        {mlflowCfg?.default_experiment_url ? (
+          <p className="mt-2 text-sm text-indigo-400/90">
+            <a href={mlflowCfg.default_experiment_url} className="underline hover:text-indigo-300" target="_blank" rel="noreferrer">
+              Open E-02 benchmark experiment in MLflow
+            </a>
+            {mlflowCfg.databricks_host ? (
+              <span className="text-slate-500"> — {mlflowCfg.databricks_host}</span>
+            ) : null}
+          </p>
+        ) : (
+          <p className="mt-2 text-xs text-slate-600">
+            Set DATABRICKS_HOST in the app environment for MLflow deep links.
+          </p>
+        )}
       </div>
 
       <RunBenchmarkPanel />
@@ -218,6 +249,39 @@ export function Benchmark() {
         </p>
       ) : (
         <div className="grid gap-6 lg:grid-cols-2">
+          {tierRows.length > 0 ? (
+            <section className="lg:col-span-2 rounded-xl border border-slate-800 bg-slate-900/50 p-6">
+              <h3 className="mb-3 text-sm font-semibold uppercase tracking-wide text-slate-500">
+                By eval tier (L1–L4)
+              </h3>
+              <p className="mb-4 text-xs text-slate-500">
+                Rows produced when benchmarks record per-question tier (see E-02). Use this to see where RAG vs Genie vs agents diverge on harder questions.
+              </p>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-sm text-slate-300">
+                  <thead>
+                    <tr className="border-b border-slate-800 text-xs uppercase text-slate-500">
+                      <th className="py-2 pr-4">Tier</th>
+                      <th className="py-2 pr-4">Approach</th>
+                      <th className="py-2 pr-4">Scorer</th>
+                      <th className="py-2">Score</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {tierRows.slice(0, 40).map((r, i) => (
+                      <tr key={`${r.tier}-${r.approach}-${r.scorer}-${i}`} className="border-b border-slate-800/60">
+                        <td className="py-2 pr-4 font-mono text-xs">{r.tier}</td>
+                        <td className="py-2 pr-4">{r.approach}</td>
+                        <td className="py-2 pr-4">{r.scorer}</td>
+                        <td className="py-2">{typeof r.score === "number" ? r.score.toFixed(3) : r.score}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          ) : null}
+
           <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-6">
             <h3 className="mb-4 text-sm font-semibold uppercase tracking-wide text-slate-500">
               Radar -- Multi-Metric Comparison

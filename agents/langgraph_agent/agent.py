@@ -1,9 +1,11 @@
 """A-02: LangGraph Multi-Step Agent -- Graph-based orchestration with explicit state.
 
-Nodes: query_parser, retrieval_router, sql_executor, rag_retriever, synthesizer, validator.
+Nodes: teaching_guidance_skill (deterministic domain hints), query_parser, sql_executor,
+rag_retriever, synthesizer, validator.
 Edges: conditional routing based on question type classification.
 """
-import json, os
+import os
+import re
 from typing import Literal, Optional, TypedDict
 
 from databricks_langchain import ChatDatabricks
@@ -18,8 +20,34 @@ VS_INDEX = f"{CATALOG}.{SCHEMA}.vs_protocols_dense"
 llm = ChatDatabricks(endpoint=LLM_ENDPOINT, temperature=0, max_tokens=2048)
 
 
+def teaching_guidance_skill(question: str) -> str:
+    """Deterministic domain skill: maps question cues to table/column hints (no LLM).
+
+    Runs before retrieval/SQL so the synthesizer can combine guidance with grounded results.
+    """
+    q = question.lower()
+    hints: list[str] = []
+    if re.search(r"\badverse|ae\b|safety", q):
+        hints.append("Adverse events: prefer `adverse_events` joined to `trials` / `patients` on trial and subject keys.")
+    if re.search(r"\blab\b|creatinine|glucose|cbc", q):
+        hints.append("Labs: use `lab_results` with measure/time filters; watch units across sites.")
+    if re.search(r"\bpatient|enrollment|cohort|demographic", q):
+        hints.append("Patients: `patients` links to `trials`; check enrollment status columns.")
+    if re.search(r"\bprotocol|amendment|inclusion|exclusion", q):
+        hints.append("Narrative protocol: vector index `vs_protocols_dense` and `protocol_amendments` for structured deltas.")
+    if re.search(r"\bsite|country|region", q):
+        hints.append("Site metrics: `site_performance` for operational KPIs by geography.")
+    if not hints:
+        hints.append(
+            "General: core facts live in `trials`, `patients`, `adverse_events`, `lab_results`, "
+            "`site_performance`, `protocol_amendments`; join on published keys."
+        )
+    return "Teaching guidance (deterministic):\n- " + "\n- ".join(hints)
+
+
 class AgentState(TypedDict):
     question: str
+    guidance: str
     question_type: Literal["structured", "unstructured", "hybrid"]
     sql_result: Optional[str]
     rag_chunks: Optional[list[str]]
@@ -28,10 +56,15 @@ class AgentState(TypedDict):
     iteration_count: int
 
 
+def guidance_skill(state: AgentState) -> dict:
+    return {"guidance": teaching_guidance_skill(state["question"])}
+
+
 def query_parser(state: AgentState) -> dict:
     prompt = (
         f"Classify this clinical trial question as 'structured' (needs SQL/counts), "
         f"'unstructured' (needs protocol text), or 'hybrid' (needs both).\n"
+        f"Context:\n{state.get('guidance', '')}\n\n"
         f"Question: {state['question']}\nType (one word):"
     )
     resp = llm.invoke(prompt)
@@ -62,6 +95,8 @@ def rag_retriever(state: AgentState) -> dict:
 
 def synthesizer(state: AgentState) -> dict:
     context_parts = []
+    if state.get("guidance"):
+        context_parts.append(state["guidance"])
     if state.get("sql_result"):
         context_parts.append(f"SQL: {state['sql_result']}")
     if state.get("rag_chunks"):
@@ -98,13 +133,15 @@ def after_structured(state: AgentState) -> str:
 
 
 graph = StateGraph(AgentState)
+graph.add_node("guidance_skill", guidance_skill)
 graph.add_node("query_parser", query_parser)
 graph.add_node("sql_executor", sql_executor)
 graph.add_node("rag_retriever", rag_retriever)
 graph.add_node("synthesizer", synthesizer)
 graph.add_node("validator", validator)
 
-graph.set_entry_point("query_parser")
+graph.set_entry_point("guidance_skill")
+graph.add_edge("guidance_skill", "query_parser")
 graph.add_conditional_edges("query_parser", route_by_type, {"sql_executor": "sql_executor", "rag_retriever": "rag_retriever"})
 graph.add_conditional_edges("sql_executor", after_structured, {"rag_retriever": "rag_retriever", "synthesizer": "synthesizer"})
 graph.add_edge("rag_retriever", "synthesizer")
@@ -115,9 +152,17 @@ agent = graph.compile()
 
 
 def invoke(question: str) -> dict:
-    result = agent.invoke({"question": question, "tool_calls": [], "iteration_count": 0})
+    result = agent.invoke(
+        {
+            "question": question,
+            "guidance": "",
+            "tool_calls": [],
+            "iteration_count": 0,
+        }
+    )
     return {
         "answer": result.get("synthesis", ""),
+        "guidance": result.get("guidance"),
         "question_type": result.get("question_type"),
         "tool_calls": result.get("tool_calls", []),
         "rag_chunks": result.get("rag_chunks"),

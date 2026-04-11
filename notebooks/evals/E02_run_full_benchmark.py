@@ -7,6 +7,10 @@
 # MAGIC **Teaching Point:** **Batch eval discipline** beats ad-hoc notebook scores: fixed dataset, fixed scorers, logged run lineage. Without a table contract, "which agent won?" becomes unanswerable after two sprints.
 # MAGIC
 # MAGIC **Eval Focus:** Throughput, failure rate, mean/median scores per scorer, cost proxies, and run reproducibility (git SHA, package versions).
+# MAGIC
+# MAGIC **Operational metrics (Delta `benchmark_results`):** Each row includes **`latency_ms`** (ms per aggregate row) and **`token_count`** (tokens, from serving `usage` when present). Synthetic scorer rows `latency_ms_mean` and `token_count_mean` support Pareto plots in E-03. **`estimated_cost_usd`** is optional: set widget rates below; when non-zero, per-call cost is derived from input/output token split when available, else blended **`usd_per_1k_tokens` × total tokens** (approximate; compare runs using the same rates).
+# MAGIC
+# MAGIC **MLflow:** After **`%pip install mlflow`**, call **`mlflow.set_tracking_uri("databricks")`** before **`set_experiment`** so metrics/traces go to the workspace (the pip wheel defaults to local **`./mlruns`**, which looks empty in the UI). This notebook also calls **`mlflow.tracing.enable()`** and **`enable_system_metrics_logging()`** so **Traces** and **system metrics** are collected. Runs use **`/Shared/{catalog}/agentbench/E02_full_benchmark`**. The parent run logs **`parent_mean_score`**, **`parent_result_rows`**, and **`parent_error_rows`**. Nested runs add **`eval_*` metrics** and **`genai_evaluate_aggregates.json`**.
 
 # COMMAND ----------
 
@@ -15,33 +19,54 @@
 
 # COMMAND ----------
 
+import os
+
+# Must run before any `import mlflow` / `mlflow.genai` (the scorers cell imports
+# `mlflow.genai.scorers`). Otherwise `genai.evaluate` trace validation wraps predict_fn
+# and raises: RuntimeError: generator didn't stop after throw()
+os.environ["MLFLOW_GENAI_EVAL_SKIP_TRACE_VALIDATION"] = "true"
+
 dbutils.widgets.text("catalog", "agentbench", "Catalog")
 dbutils.widgets.text("schema", "clinical_trials", "Schema")
 dbutils.widgets.text("approaches", "", "Comma-separated approach short_ids (blank = all)")
 dbutils.widgets.dropdown("mode", "full", ["full", "quick_test"], "Benchmark mode")
+dbutils.widgets.dropdown(
+    "quick_test_preset",
+    "default",
+    ["default", "retrieval_triplet"],
+    "When mode=quick_test and approaches blank: default=R02,A02,R03 smoke; retrieval_triplet=R02,R04,R09",
+)
 dbutils.widgets.text("max_questions", "0", "Max questions (0 = all)")
+dbutils.widgets.text("usd_per_1k_input", "0", "USD per 1k input/prompt tokens (0 = use blended only)")
+dbutils.widgets.text("usd_per_1k_output", "0", "USD per 1k output/completion tokens (0 = use blended only)")
+dbutils.widgets.text("usd_per_1k_tokens", "0.003", "Blended USD per 1k total tokens if split rates unused")
 
 catalog = dbutils.widgets.get("catalog")
 schema = dbutils.widgets.get("schema")
 approaches_filter = [a.strip() for a in dbutils.widgets.get("approaches").split(",") if a.strip()]
 benchmark_mode = dbutils.widgets.get("mode")
+quick_test_preset = dbutils.widgets.get("quick_test_preset")
 max_questions = int(dbutils.widgets.get("max_questions") or "0")
+usd_per_1k_input = float(dbutils.widgets.get("usd_per_1k_input") or "0")
+usd_per_1k_output = float(dbutils.widgets.get("usd_per_1k_output") or "0")
+usd_per_1k_tokens = float(dbutils.widgets.get("usd_per_1k_tokens") or "0")
 
-QUICK_TEST_APPROACHES = ["R01", "R02", "R03"]
+QUICK_TEST_PRESETS = {
+    "default": ["R02", "A02", "R03"],
+    "retrieval_triplet": ["R02", "R04", "R09"],
+}
 QUICK_TEST_MAX_QUESTIONS = 5
 
 if benchmark_mode == "quick_test":
     if not approaches_filter:
-        approaches_filter = QUICK_TEST_APPROACHES
+        approaches_filter = QUICK_TEST_PRESETS.get(quick_test_preset, QUICK_TEST_PRESETS["default"])
     if max_questions <= 0:
         max_questions = QUICK_TEST_MAX_QUESTIONS
-    print(f"QUICK TEST MODE: approaches={approaches_filter}, max_questions={max_questions}")
+    print(
+        f"QUICK TEST MODE: preset={quick_test_preset}, approaches={approaches_filter}, max_questions={max_questions}"
+    )
 
 BENCHMARK_TABLE = f"{catalog}.evals.benchmark_results"
-
-# COMMAND ----------
-
-# MAGIC %run ../helpers/common
 
 # COMMAND ----------
 
@@ -49,14 +74,19 @@ BENCHMARK_TABLE = f"{catalog}.evals.benchmark_results"
 
 # COMMAND ----------
 
-# MAGIC %run ../evals/E01_scorer_definitions
+# Scorers: single source of truth with FastAPI + E-01 teaching notebook
+import sys, os
+_e02_root = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)) if "__file__" in dir() else os.getcwd(), "..", ".."))
+if _e02_root not in sys.path:
+    sys.path.insert(0, _e02_root)
+from backend.scorers.registry import get_scorers, scorer_names_for_approach, judge_model_uri
 
 # COMMAND ----------
 
 # MAGIC %md
 # MAGIC ## Part 1: Conceptual Framing
 # MAGIC
-# MAGIC **Pipeline.** Load eval dataset (Delta or MLflow dataset URI) -> for each `approach_fn`, run `mlflow.genai.evaluate` inside a named run -> flatten outputs (example id, scores, latency, tokens) -> append to `benchmark_results` with columns: `run_id`, `approach_name`, `example_id`, `created_at`, scorer columns, `error`, `trace_id`.
+# MAGIC **Pipeline.** Load eval dataset (Delta or MLflow dataset URI) -> for each `approach_fn`, run `mlflow.genai.evaluate` inside a named run -> flatten outputs (scores, latency, tokens, optional estimated USD) -> append to `benchmark_results` with columns including `run_id`, `approach`, `tier`, `scorer`, `score`, `latency_ms`, `token_count`, `estimated_cost_usd`.
 # MAGIC
 # MAGIC **Idempotency.** Use `approach_name + dataset_version + git_sha` as a logical key so you can skip or overwrite prior batches intentionally.
 
@@ -69,8 +99,10 @@ BENCHMARK_TABLE = f"{catalog}.evals.benchmark_results"
 
 # COMMAND ----------
 
+import json
 import time
 import hashlib
+import traceback
 import mlflow
 from collections import defaultdict
 from databricks.sdk import WorkspaceClient
@@ -80,9 +112,42 @@ w = WorkspaceClient()
 _call_metrics: list[dict] = []
 
 
+def _run_id_from_handle(run_handle) -> str:
+    """Read run UUID from the object returned by ``mlflow.start_run()`` (an ``ActiveRun``).
+
+    Do **not** use ``mlflow.active_run()`` for this: on Databricks it can be ``None`` briefly or
+    in async contexts even while a ``with mlflow.start_run()`` block is active, which yields
+    ``'NoneType' object has no attribute 'info'`` when chaining ``.info.run_id``.
+    """
+    info = getattr(run_handle, "info", None)
+    if info is None:
+        raise RuntimeError(
+            "mlflow.start_run() returned a handle without .info — check MLflow version and "
+            "tracking backend."
+        )
+    return info.run_id
+
+
+def _estimate_cost_usd(usage, total_tokens: int, r_in: float, r_out: float, r_blend: float) -> float:
+    """Approximate USD from usage; prefers prompt+completion split when rates and fields exist."""
+    pt = ct = None
+    if usage:
+        pt = getattr(usage, "prompt_tokens", None)
+        if pt is None:
+            pt = getattr(usage, "input_tokens", None)
+        ct = getattr(usage, "completion_tokens", None)
+        if ct is None:
+            ct = getattr(usage, "output_tokens", None)
+    if pt is not None and ct is not None and r_in > 0 and r_out > 0:
+        return (pt / 1000.0) * r_in + (ct / 1000.0) * r_out
+    if r_blend > 0 and total_tokens:
+        return (total_tokens / 1000.0) * r_blend
+    return 0.0
+
+
 def _build_predict_fn(endpoint_name: str, approach_id: str):
     """Build a predict_fn that queries a serving endpoint, returns BenchmarkPrediction,
-    and appends per-call latency/tokens to _call_metrics for downstream persistence."""
+    and appends per-call latency/tokens/cost to _call_metrics for downstream persistence."""
     def _approach(question: str) -> BenchmarkPrediction:
         t0 = time.perf_counter()
         resp = w.serving_endpoints.query(
@@ -94,65 +159,123 @@ def _build_predict_fn(endpoint_name: str, approach_id: str):
         if hasattr(resp, "choices") and resp.choices:
             answer = resp.choices[0].message.content
         tokens = getattr(resp, "usage", None)
-        token_count = (tokens.total_tokens if tokens else 0) if tokens else 0
-        _call_metrics.append({"question": question, "latency_ms": latency, "token_count": token_count})
+        token_count = int((tokens.total_tokens if tokens else 0) or 0) if tokens else 0
+        est_cost = _estimate_cost_usd(tokens, token_count, usd_per_1k_input, usd_per_1k_output, usd_per_1k_tokens)
+        _call_metrics.append({
+            "question": question,
+            "latency_ms": latency,
+            "token_count": token_count,
+            "estimated_cost_usd": est_cost,
+        })
         return BenchmarkPrediction(
             answer=answer, latency_ms=latency, token_count=token_count,
         )
     return make_predict_fn(_approach, approach_id)
 
 
-def run_approach_benchmark(approach_fn, approach_name, dataset, scorers=None):
+def _log_genai_eval_aggregates_for_ui(results) -> None:
+    """Duplicate genai.evaluate aggregate scores into standard metrics + a JSON artifact.
+
+    Workspace UIs often attach GenAI evaluation results to assessments/traces, leaving the
+    classic Metrics tab empty; this makes per-approach nested runs inspectable at a glance.
+    """
+    metrics = getattr(results, "metrics", None)
+    if not isinstance(metrics, dict):
+        metrics = dict(metrics) if metrics is not None else {}
+    payload: dict = {}
+    for raw_name, val in metrics.items():
+        safe = "eval_" + "".join(c if c.isalnum() or c in "._" else "_" for c in str(raw_name))[:200]
+        try:
+            if isinstance(val, bool):
+                mlflow.log_param(safe, str(val))
+                payload[str(raw_name)] = val
+            elif isinstance(val, (int, float)):
+                mlflow.log_metric(safe, float(val))
+                payload[str(raw_name)] = float(val)
+            elif hasattr(val, "item"):
+                f = float(val.item())
+                mlflow.log_metric(safe, f)
+                payload[str(raw_name)] = f
+            else:
+                s = str(val)[:1000]
+                mlflow.log_param(safe + "_value", s)
+                payload[str(raw_name)] = s
+        except Exception:
+            payload[str(raw_name)] = "<unlogged>"
+    mlflow.log_text(json.dumps(payload, indent=2), "genai_evaluate_aggregates.json")
+    if not metrics:
+        mlflow.log_param("eval_aggregate_metrics_empty", "true")
+
+
+def run_approach_benchmark(approach_fn, approach_name, dataset, scorers=None, parent_run_id=None):
     """Run mlflow.genai.evaluate for a single approach and return results + run_id."""
-    with mlflow.start_run(run_name=f"benchmark_{approach_name}", nested=True) as run:
+    from mlflow.environment_variables import MLFLOW_GENAI_EVAL_SKIP_TRACE_VALIDATION
+
+    MLFLOW_GENAI_EVAL_SKIP_TRACE_VALIDATION.set(True)
+
+    _kwargs: dict = {"run_name": f"benchmark_{approach_name}", "nested": True}
+    if parent_run_id:
+        _kwargs["parent_run_id"] = parent_run_id
+    _nested = mlflow.start_run(**_kwargs)
+    run_id = _run_id_from_handle(_nested)
+    with _nested:
         mlflow.log_param("approach_name", approach_name)
         mlflow.log_param("catalog", catalog)
         mlflow.log_param("schema", schema)
         mlflow.log_param("num_examples", len(dataset))
+        mlflow.log_param("judge_model", judge_model_uri())
+        mlflow.log_param("scorer_manifest", ",".join(scorer_names_for_approach(approach_name)))
         results = mlflow.genai.evaluate(
             data=dataset, predict_fn=approach_fn, scorers=scorers or [],
         )
-        return results, run.info.run_id
+        _log_genai_eval_aggregates_for_ui(results)
+        return results, run_id
 
 
 def flatten_results(results, approach_name, run_id, eval_rows, call_metrics):
     """Convert mlflow.genai.evaluate results + operational metrics into flat rows.
 
     Emits per-scorer rows (tier="all") from results.metrics, plus synthetic
-    latency_ms_mean and token_count_mean rows broken down by tier.
+    latency_ms_mean, token_count_mean, and estimated_cost_usd_mean rows broken down by tier.
     """
     flat = []
     all_latencies = [m["latency_ms"] for m in call_metrics]
     all_tokens = [m["token_count"] for m in call_metrics]
+    all_costs = [m.get("estimated_cost_usd", 0.0) for m in call_metrics]
     mean_lat = sum(all_latencies) / len(all_latencies) if all_latencies else 0.0
     mean_tok = sum(all_tokens) / len(all_tokens) if all_tokens else 0.0
+    mean_cost = sum(all_costs) / len(all_costs) if all_costs else 0.0
+
+    def _row(tier, scorer, score, lat, tok, cost):
+        return {
+            "approach": approach_name, "tier": tier, "scorer": scorer,
+            "score": float(score) if score is not None else 0.0,
+            "run_id": run_id, "latency_ms": lat, "token_count": int(tok),
+            "estimated_cost_usd": float(cost),
+        }
 
     for metric_name, value in (results.metrics or {}).items():
-        flat.append({
-            "approach": approach_name, "tier": "all", "scorer": metric_name,
-            "score": float(value) if value is not None else 0.0,
-            "run_id": run_id, "latency_ms": mean_lat, "token_count": int(mean_tok),
-        })
+        flat.append(_row("all", metric_name, value, mean_lat, mean_tok, mean_cost))
 
-    flat.append({"approach": approach_name, "tier": "all", "scorer": "latency_ms_mean",
-                 "score": mean_lat, "run_id": run_id, "latency_ms": mean_lat, "token_count": int(mean_tok)})
-    flat.append({"approach": approach_name, "tier": "all", "scorer": "token_count_mean",
-                 "score": mean_tok, "run_id": run_id, "latency_ms": mean_lat, "token_count": int(mean_tok)})
+    flat.append(_row("all", "latency_ms_mean", mean_lat, mean_lat, mean_tok, mean_cost))
+    flat.append(_row("all", "token_count_mean", mean_tok, mean_lat, mean_tok, mean_cost))
+    flat.append(_row("all", "estimated_cost_usd_mean", mean_cost, mean_lat, mean_tok, mean_cost))
 
     q_to_tier = {r.get("question", ""): r.get("tier", "all") for r in eval_rows}
-    tier_metrics = defaultdict(lambda: {"latencies": [], "tokens": []})
+    tier_metrics = defaultdict(lambda: {"latencies": [], "tokens": [], "costs": []})
     for m in call_metrics:
         tier = q_to_tier.get(m["question"], "all")
         tier_metrics[tier]["latencies"].append(m["latency_ms"])
         tier_metrics[tier]["tokens"].append(m["token_count"])
+        tier_metrics[tier]["costs"].append(m.get("estimated_cost_usd", 0.0))
 
     for tier, vals in tier_metrics.items():
         t_lat = sum(vals["latencies"]) / len(vals["latencies"]) if vals["latencies"] else 0.0
         t_tok = sum(vals["tokens"]) / len(vals["tokens"]) if vals["tokens"] else 0.0
-        flat.append({"approach": approach_name, "tier": tier, "scorer": "latency_ms_mean",
-                     "score": t_lat, "run_id": run_id, "latency_ms": t_lat, "token_count": int(t_tok)})
-        flat.append({"approach": approach_name, "tier": tier, "scorer": "token_count_mean",
-                     "score": t_tok, "run_id": run_id, "latency_ms": t_lat, "token_count": int(t_tok)})
+        t_cost = sum(vals["costs"]) / len(vals["costs"]) if vals["costs"] else 0.0
+        flat.append(_row(tier, "latency_ms_mean", t_lat, t_lat, t_tok, t_cost))
+        flat.append(_row(tier, "token_count_mean", t_tok, t_lat, t_tok, t_cost))
+        flat.append(_row(tier, "estimated_cost_usd_mean", t_cost, t_lat, t_tok, t_cost))
 
     return flat
 
@@ -160,7 +283,7 @@ def flatten_results(results, approach_name, run_id, eval_rows, call_metrics):
 _schema_migrated = False
 
 def _ensure_benchmark_schema():
-    """Add latency_ms / token_count columns if the table predates them."""
+    """Add latency_ms / token_count / estimated_cost_usd columns if the table predates them."""
     global _schema_migrated
     if _schema_migrated:
         return
@@ -169,6 +292,8 @@ def _ensure_benchmark_schema():
         spark.sql(f"ALTER TABLE {BENCHMARK_TABLE} ADD COLUMNS (latency_ms DOUBLE)")
     if "token_count" not in cols:
         spark.sql(f"ALTER TABLE {BENCHMARK_TABLE} ADD COLUMNS (token_count INT)")
+    if "estimated_cost_usd" not in cols:
+        spark.sql(f"ALTER TABLE {BENCHMARK_TABLE} ADD COLUMNS (estimated_cost_usd DOUBLE)")
     _schema_migrated = True
 
 def write_results_to_delta(rows: list[dict]):
@@ -183,8 +308,13 @@ def write_results_to_delta(rows: list[dict]):
         s = r["scorer"].replace("'", "''")
         lat = r.get("latency_ms", 0.0)
         tok = r.get("token_count", 0)
-        values.append(f"('{a}', '{t}', '{s}', {r['score']}, '{r['run_id']}', {lat}, {tok})")
-    sql = f"INSERT INTO {BENCHMARK_TABLE} (approach, tier, scorer, score, run_id, latency_ms, token_count) VALUES {', '.join(values)}"
+        cost = r.get("estimated_cost_usd", 0.0)
+        values.append(f"('{a}', '{t}', '{s}', {r['score']}, '{r['run_id']}', {lat}, {tok}, {cost})")
+    sql = (
+        f"INSERT INTO {BENCHMARK_TABLE} "
+        "(approach, tier, scorer, score, run_id, latency_ms, token_count, estimated_cost_usd) "
+        f"VALUES {', '.join(values)}"
+    )
     spark.sql(sql)
 
 # COMMAND ----------
@@ -266,10 +396,23 @@ except ImportError:
             ("R-02: Simple RAG",          "R02", "simple_rag",          "retrieval", "agentbench-r02-simple-rag"),
             ("R-03: Genie Tool",          "R03", "genie_tool",          "retrieval", "agentbench-r03-genie-tool"),
             ("A-01: ReAct Agent",         "A01", "react_agent",         "agent",     "agentbench-a01-react-agent"),
+            ("A-02: LangGraph Multi-Step", "A02", "langgraph_agent",    "agent",     "agentbench-a02-langgraph-agent"),
             ("A-04: Simple Router",       "A04", "simple_router",       "agent",     "agentbench-a04-simple-router"),
         ]
     }
     print("WARNING: Could not import backend.models.approach; using inline fallback (deployed approaches only).")
+
+
+def load_eval_dataset(catalog: str, schema: str = "evals") -> list[dict]:
+    """Load rows from ``{catalog}.evals.eval_dataset_v1`` (same contract as ``helpers/common.py``).
+
+    Defined here so E02 does not ``%run`` ``helpers/common`` (that module imports LangChain/VS deps).
+    The ``schema`` widget names the clinical schema for endpoints; eval questions still live under ``evals``.
+    """
+    _ = schema
+    df = spark.table(f"`{catalog}`.`evals`.eval_dataset_v1")
+    return [row.asDict() for row in df.collect()]
+
 
 eval_rows = load_eval_dataset(catalog, schema)
 eval_data = []
@@ -300,24 +443,51 @@ print(f"Approaches to benchmark: {[a.short_id for _, a in target_approaches]}")
 
 # COMMAND ----------
 
-mlflow.set_experiment(f"/Shared/agentbench/E02_full_benchmark")
+# Pip-installed MLflow defaults to local file storage; workspace experiments would show empty runs.
+import os
+
+mlflow.set_tracking_uri("databricks")
+# Force true: setdefault does not override cluster env "false"; must match widget cell above.
+os.environ["MLFLOW_GENAI_EVAL_SKIP_TRACE_VALIDATION"] = "true"
+# Workspace Traces + system metrics: the genai.evaluate *validation* probe is what conflicted with
+# serving predict_fn (generator/throw bug); that probe is skipped via MLFLOW_GENAI_EVAL_SKIP_TRACE_VALIDATION.
+mlflow.tracing.enable()
+mlflow.system_metrics.enable_system_metrics_logging()
+
+# MLflow does not create workspace folders; /Shared/{catalog}/agentbench must exist first.
+w.workspace.mkdirs(f"/Shared/{catalog}/agentbench")
+
+mlflow.set_experiment(f"/Shared/{catalog}/agentbench/E02_full_benchmark")
 
 all_results = []
 
-with mlflow.start_run(run_name=f"E02_benchmark_{dataset_hash}") as parent_run:
+_parent = mlflow.start_run(run_name=f"E02_benchmark_{dataset_hash}")
+parent_run_id = _run_id_from_handle(_parent)
+with _parent:
     mlflow.log_param("dataset_hash", dataset_hash)
     mlflow.log_param("num_examples", len(eval_data))
     mlflow.log_param("num_approaches", len(target_approaches))
     mlflow.log_param("approach_ids", [a.short_id for _, a in target_approaches])
+    mlflow.log_param("judge_model", judge_model_uri())
 
     try:
         import subprocess
-        git_sha = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], text=True).strip()
+
+        git_sha = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
         mlflow.log_param("git_sha", git_sha)
     except Exception:
         pass
 
     mlflow.log_param("mlflow_version", mlflow.__version__)
+    mlflow.log_param("usd_per_1k_input", usd_per_1k_input)
+    mlflow.log_param("usd_per_1k_output", usd_per_1k_output)
+    mlflow.log_param("usd_per_1k_tokens", usd_per_1k_tokens)
+
+    benchmark_failures: list[dict] = []
 
     for i, (key, approach) in enumerate(target_approaches):
         print(f"\n[{i+1}/{len(target_approaches)}] Benchmarking {approach.short_id} ({approach.endpoint_name})...")
@@ -326,23 +496,43 @@ with mlflow.start_run(run_name=f"E02_benchmark_{dataset_hash}") as parent_run:
         scorers = get_scorers(approach.short_id)
 
         try:
-            results, run_id = run_approach_benchmark(predict_fn, approach.short_id, eval_data, scorers)
+            results, run_id = run_approach_benchmark(
+                predict_fn, approach.short_id, eval_data, scorers, parent_run_id=parent_run_id
+            )
             flat = flatten_results(results, approach.short_id, run_id, eval_rows, list(_call_metrics))
             all_results.extend(flat)
             print(f"  {approach.short_id}: {len(flat)} metric rows logged")
         except Exception as e:
             print(f"  {approach.short_id}: FAILED — {e}")
+            benchmark_failures.append(
+                {
+                    "approach": approach.short_id,
+                    "error": str(e),
+                    "traceback": traceback.format_exc(),
+                }
+            )
             all_results.append({
                 "approach": approach.short_id, "tier": "all",
-                "scorer": "error", "score": 0.0, "run_id": parent_run.info.run_id,
-                "latency_ms": 0.0, "token_count": 0,
+                "scorer": "error", "score": 0.0, "run_id": parent_run_id,
+                "latency_ms": 0.0, "token_count": 0, "estimated_cost_usd": 0.0,
             })
+
+    if benchmark_failures:
+        mlflow.log_text(json.dumps(benchmark_failures, indent=2), "benchmark_failures.json")
 
     if all_results:
         write_results_to_delta(all_results)
         print(f"\nWrote {len(all_results)} result rows to {BENCHMARK_TABLE}")
 
     mlflow.log_param("total_result_rows", len(all_results))
+    mlflow.log_metric("parent_result_rows", float(len(all_results)))
+    if all_results:
+        err_rows = sum(1 for r in all_results if r.get("scorer") == "error")
+        mlflow.log_metric("parent_error_rows", float(err_rows))
+        non_err = [r for r in all_results if r.get("scorer") != "error"]
+        if non_err:
+            scores = [float(r["score"]) for r in non_err]
+            mlflow.log_metric("parent_mean_score", sum(scores) / len(scores))
 
 # COMMAND ----------
 

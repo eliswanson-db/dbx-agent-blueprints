@@ -24,7 +24,7 @@ from pyspark.sql.types import BooleanType, DateType, DoubleType, IntegerType, St
 
 from dbldatagen import DataGenerator
 
-dbutils.widgets.text("catalog", "agentbench", "Catalog")
+dbutils.widgets.text("catalog", "eswanson_demo", "Catalog")
 dbutils.widgets.text("schema", "clinical_trials", "Schema")
 dbutils.widgets.text("llm_endpoint", "databricks-meta-llama-3-3-70b-instruct", "LLM Endpoint")
 dbutils.widgets.dropdown("force_regenerate", "false", ["true", "false"], "Force Regenerate Rationale")
@@ -48,7 +48,15 @@ def save_tbl(t: str) -> str:
     return f"{catalog}.{schema}.{t}"
 
 
-spark.sql(f"CREATE CATALOG IF NOT EXISTS `{catalog}`")
+# Do not CREATE CATALOG from SQL: on Default Storage accounts it often fails with
+# INVALID_STATE / managed location. Create the catalog in Catalog Explorer first.
+_existing_catalogs = {row[0] for row in spark.sql("SHOW CATALOGS").collect()}
+if catalog not in _existing_catalogs:
+    raise ValueError(
+        f"Catalog {catalog!r} is missing or not visible to this cluster. "
+        "Create it in Catalog Explorer (or grant access), then re-run. "
+        "Do not rely on CREATE CATALOG from this notebook."
+    )
 spark.sql(f"CREATE SCHEMA IF NOT EXISTS `{catalog}`.`{schema}`")
 spark.sql(f"USE CATALOG `{catalog}`")
 spark.sql(f"USE SCHEMA `{schema}`")
@@ -156,13 +164,14 @@ trials_spec = (
         maxValue=2400,
         random=True,
     )
+    # dbldatagen BooleanType + values=[True,False] emits CASE ... ELSE values[-1] typed as STRING on Spark 3.5+.
+    # Generate 0/1 then cast to boolean after build.
     .withColumn(
-        "has_biomarker_stratification",
-        BooleanType(),
-        values=[True, False],
-        weights=[1, 1],
+        "_bm_rnd",
+        IntegerType(),
+        minValue=0,
+        maxValue=1,
         random=True,
-        percentNulls=0.1,
     )
     .withColumn(
         "prior_therapy_required",
@@ -174,6 +183,19 @@ trials_spec = (
 )
 
 df_trials = trials_spec.build().drop("trial_num")
+df_trials = (
+    df_trials.withColumn(
+        "has_biomarker_stratification",
+        (F.col("_bm_rnd") == F.lit(1)).cast(BooleanType()),
+    )
+    .drop("_bm_rnd")
+    .withColumn(
+        "has_biomarker_stratification",
+        F.when(F.rand(44) < F.lit(0.1), F.lit(None).cast(BooleanType())).otherwise(
+            F.col("has_biomarker_stratification")
+        ),
+    )
+)
 df_trials.write.mode("overwrite").format("delta").option("overwriteSchema", "true").saveAsTable(
     save_tbl("trials")
 )
@@ -189,7 +211,7 @@ print(f"trials: {len(trial_ids)} trial_ids materialized")
 # MAGIC
 # MAGIC - **NCT identifiers** are deterministic in shape (`NCT` + 8 digits) with **unique** numeric cores via `uniqueValues`, avoiding template collisions.
 # MAGIC - **Weighted categoricals** mimic real portfolio skew (e.g. Phase III-heavy, mixed sponsors/indications).
-# MAGIC - **`has_biomarker_stratification`** uses **`percentNulls`** so a slice of trials has unknown stratification flags—useful for null-aware analytics.
+# MAGIC - **`has_biomarker_stratification`** is ~10% null (post-build) so null-aware analytics still apply; dbldatagen `percentNulls` on booleans is avoided due to Spark type rules.
 
 # COMMAND ----------
 
@@ -423,15 +445,19 @@ ae_spec = (
         random=True,
     )
     .withColumn(
-        "led_to_discontinuation",
-        BooleanType(),
-        values=[True, False],
+        "_led_disc_rnd",
+        IntegerType(),
+        values=[1, 0],
         weights=[10, 90],
         random=True,
     )
 )
 
 df_ae = ae_spec.build().join(patient_trial, "patient_id", "inner")
+df_ae = df_ae.withColumn(
+    "led_to_discontinuation",
+    (F.col("_led_disc_rnd") == F.lit(1)).cast(BooleanType()),
+).drop("_led_disc_rnd")
 df_ae.write.mode("overwrite").format("delta").option("overwriteSchema", "true").saveAsTable(
     save_tbl("adverse_events")
 )

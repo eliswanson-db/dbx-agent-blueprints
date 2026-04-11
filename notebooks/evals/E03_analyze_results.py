@@ -2,7 +2,7 @@
 # MAGIC %md
 # MAGIC # E-03: Benchmark Results Analysis
 # MAGIC
-# MAGIC Reads **`benchmark_results`** (produced by E-02) and produces **comparative analysis**: rankings by **quality tier**, **Pareto frontier** plots (latency vs. correctness), and **cost-efficiency** views (score per dollar or per 1k tokens when cost columns exist). Outputs support slide-ready charts and CSV exports.
+# MAGIC Reads **`benchmark_results`** (produced by E-02) and produces **comparative analysis**: rankings by **quality tier**, **Pareto** plots (correctness vs latency, vs tokens, and vs estimated USD when E-02 logged `estimated_cost_usd_mean`), and **tier** breakdowns. Outputs support slide-ready charts and CSV exports.
 # MAGIC
 # MAGIC **Teaching Point:** **Leaderboards lie without tradeoffs.** A single "best accuracy" row hides p95 latency and failure rates. Pareto and dominance analysis make **architecture choices** defensible to engineering and product.
 # MAGIC
@@ -30,7 +30,7 @@ BENCHMARK_TABLE = f"{catalog}.evals.benchmark_results"
 # MAGIC
 # MAGIC **Queries.** Aggregate per `approach_name`: mean/median `Correctness` (or primary scorer), p95 `latency_ms`, fraction `error IS NOT NULL`, optional `total_tokens` sum. **Tiers** -- bin approaches into "fast / balanced / max quality" using thresholds on score and latency. **Pareto** -- scatter with non-dominated points highlighted (maximize score, minimize latency).
 # MAGIC
-# MAGIC **Cost efficiency** -- if E-02 logged `estimated_cost_usd` or tokens, plot score per unit cost; else document required schema addition.
+# MAGIC **Cost efficiency** — E-02 logs **`latency_ms`**, **`token_count`**, and optional **`estimated_cost_usd`** (synthetic scorer `estimated_cost_usd_mean`). Pareto charts below use latency, tokens, and USD when cost rows exist.
 
 # COMMAND ----------
 
@@ -46,6 +46,10 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 df_spark = spark.table(BENCHMARK_TABLE)
+if "estimated_cost_usd" not in df_spark.columns:
+    from pyspark.sql import functions as F
+
+    df_spark = df_spark.withColumn("estimated_cost_usd", F.lit(0.0))
 df = df_spark.toPandas()
 
 print(f"Loaded {len(df)} rows from {BENCHMARK_TABLE}")
@@ -108,7 +112,7 @@ else:
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ### Chart 3: Pareto scatter -- correctness vs. latency and correctness vs. tokens
+# MAGIC ### Chart 3: Pareto scatter -- correctness vs. latency, tokens, and estimated USD (when E-02 logged cost)
 
 # COMMAND ----------
 
@@ -126,9 +130,11 @@ def is_pareto_optimal(scores, costs):
     return optimal
 
 
-scorer_rows = df[~df["scorer"].isin(["error", "latency_ms_mean", "token_count_mean"])]
+_synth = ["error", "latency_ms_mean", "token_count_mean", "estimated_cost_usd_mean"]
+scorer_rows = df[~df["scorer"].isin(_synth)]
 latency_rows = df[df["scorer"] == "latency_ms_mean"]
 token_rows = df[df["scorer"] == "token_count_mean"]
+cost_rows = df[df["scorer"] == "estimated_cost_usd_mean"]
 
 correctness_by_approach = scorer_rows[scorer_rows["scorer"].str.contains("Correctness", case=False, na=False)].groupby("approach")["score"].mean()
 latency_by_approach = latency_rows.groupby("approach")["score"].mean()
@@ -138,10 +144,18 @@ pareto_df = pd.DataFrame({
     "correctness": correctness_by_approach,
     "latency_ms": latency_by_approach,
     "token_count": token_by_approach,
-}).dropna()
+})
+if not cost_rows.empty:
+    cost_by_approach = cost_rows.groupby("approach")["score"].mean()
+    pareto_df = pareto_df.join(cost_by_approach.rename("estimated_cost_usd"), how="left")
+
+pareto_df = pareto_df.dropna(subset=["correctness", "latency_ms", "token_count"])
 
 if len(pareto_df) > 1:
-    fig, axes = plt.subplots(1, 2, figsize=(16, 7))
+    ncols = 3 if "estimated_cost_usd" in pareto_df.columns and pareto_df["estimated_cost_usd"].notna().any() else 2
+    fig, axes = plt.subplots(1, ncols, figsize=(8 * ncols, 7))
+    if ncols == 2:
+        axes = [axes[0], axes[1]]
 
     pareto_mask_lat = is_pareto_optimal(pareto_df["correctness"].values, pareto_df["latency_ms"].values)
     for i, (idx, row) in enumerate(pareto_df.iterrows()):
@@ -164,6 +178,20 @@ if len(pareto_df) > 1:
     axes[1].set_xlabel("Mean Token Count — lower is better")
     axes[1].set_ylabel("Mean Correctness — higher is better")
     axes[1].set_title("Pareto: Correctness vs. Tokens")
+
+    if ncols == 3:
+        cost_vals = pareto_df["estimated_cost_usd"].fillna(0.0).astype(float)
+        pareto_mask_cost = is_pareto_optimal(pareto_df["correctness"].values, cost_vals.values)
+        for i, (idx, row) in enumerate(pareto_df.iterrows()):
+            marker = "*" if pareto_mask_cost[i] else "o"
+            s = 140 if pareto_mask_cost[i] else 70
+            cx = float(cost_vals.loc[idx])
+            axes[2].scatter(cx, row["correctness"], s=s, marker=marker, zorder=3)
+            axes[2].annotate(idx, (cx, row["correctness"]),
+                              textcoords="offset points", xytext=(5, 5), fontsize=8)
+        axes[2].set_xlabel("Mean Estimated Cost (USD) — lower is better")
+        axes[2].set_ylabel("Mean Correctness — higher is better")
+        axes[2].set_title("Pareto: Correctness vs. Estimated Cost")
 
     plt.tight_layout()
     display(fig)
@@ -282,7 +310,13 @@ checks["all_checks_passed"] = all_ok
 summary_json = json.dumps(checks, indent=2, default=str)
 print(summary_json)
 
-mlflow.set_experiment("/Shared/agentbench/E03_analysis")
+from databricks.sdk import WorkspaceClient
+
+_mlflow_parent = f"/Shared/{catalog}/agentbench"
+WorkspaceClient().workspace.mkdirs(_mlflow_parent)
+
+mlflow.set_tracking_uri("databricks")
+mlflow.set_experiment(f"{_mlflow_parent}/E03_analysis")
 with mlflow.start_run(run_name="E03_validation"):
     mlflow.log_text(summary_json, "benchmark_validation_summary.json")
     mlflow.log_param("row_count", row_count)

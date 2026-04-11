@@ -12,7 +12,7 @@ Create the **complete data infrastructure** for AgentBench:
 |-------|------:|-------|
 | Delta tables (core clinical schema) | **6** | `trials`, `patients`, `adverse_events`, `lab_results`, `protocol_amendments`, `site_performance` |
 | Vector Search indexes | **4** | Hosted on a single endpoint; see notebook `01_vector_indexes.py` |
-| Genie spaces | **2** | `genie_trials_analytics`, `genie_operations` (UI + API verification) |
+| Genie spaces | **2** | `genie_trials_analytics` (dbxmetagen `metagen_pipeline/` 01–05 + `07_persist_genie_config`); `genie_operations` optional (manual UI or separate automation) |
 | Unity Catalog Python functions | **8** | Scalar UDFs returning JSON strings for agent/tool use |
 | Evaluation dataset | **200** questions | 4 tiers × 50; table `eval_dataset_v1` under `{catalog}.evals` |
 
@@ -24,7 +24,7 @@ Supporting objects (e.g. `amendments_enriched`, fine-chunk tables) are created b
 
 - **Databricks workspace** with **Unity Catalog** enabled.
 - **Permissions** to create catalogs, schemas, tables, **Vector Search** endpoints and indexes, and **Genie** spaces (and to run SQL against your warehouse).
-- **SQL warehouse** available for Genie and ad-hoc validation. Default warehouse ID referenced in setup: `9f4807aa9999e7f4` (override via widget in `02_genie_spaces.py` if needed).
+- **SQL warehouse** available for Genie and ad-hoc validation. Set **`sql_warehouse_id`** in [`resources/variables.yml`](../resources/variables.yml) to a real warehouse in this workspace (defaults are placeholders — do not rely on copied IDs). **UC volume** under `{catalog}.{schema}` for `volume_name` (bundle default `agentbench_metadata`) — required for metagen step 05 / Genie exports.
 - **Cluster / serverless** suitable for Spark + `dbldatagen` for `00_data_generation.py`.
 - **Model serving endpoint** for LLM generation (default `databricks-meta-llama-3-3-70b-instruct`). Required by `00_data_generation.py` (rationale text) and `04_eval_dataset.py` (question diversification). Configure via `llm_endpoint` widget.
 
@@ -32,13 +32,13 @@ Supporting objects (e.g. `amendments_enriched`, fine-chunk tables) are created b
 
 ## Implementation status
 
-All **five** setup notebooks are **implemented** in-repo:
+Core **four** setup notebooks plus **dbxmetagen integration** (`metagen_pipeline/` + persistence) are **implemented** in-repo:
 
 | Notebook | Path | Status |
 |----------|------|--------|
 | Data generation | `notebooks/00_setup/00_data_generation.py` | **UPDATED** — dbldatagen six tables + LLM-generated `rationale_text` via `ai_query()` (800-1200 words per amendment) |
 | Vector indexes | `notebooks/00_setup/01_vector_indexes.py` | **COMPLETE** — four indexes on `protocol_amendments`-derived corpora |
-| Genie spaces | `notebooks/00_setup/02_genie_spaces.py` | **COMPLETE** — UI setup guide + API verification cells |
+| Genie (analytics) | `metagen_pipeline/01_generate_metadata.py` … `05_create_genie_space.py` + `notebooks/00_setup/07_persist_genie_config.py` | **COMPLETE** — aligned with `dbxmetagen/examples/integration`; bundle tasks `metagen_01`–`metagen_05`, `persist_genie_config` |
 | UC functions | `notebooks/00_setup/03_uc_functions.py` | **COMPLETE** — eight Python scalar UDFs |
 | Eval dataset | `notebooks/00_setup/04_eval_dataset.py` | **UPDATED** — 200 questions with LLM-diversified L1/L2 phrasings, natural L3/L4, `question_style` + `original_template` metadata |
 
@@ -50,14 +50,16 @@ Phase 0 work in practice is **execution + validation**, not greenfield authoring
 
 Widgets are consistent across notebooks unless noted:
 
-| Widget | Typical default | Purpose |
+| Widget / variable | Typical default | Purpose |
 |--------|-----------------|--------|
-| `catalog` | `agentbench` | Unity Catalog catalog |
+| `catalog` | `agentbench` | Unity Catalog catalog (must exist before `00_data_generation`) |
 | `schema` | `clinical_trials` | Clinical Delta schema |
-| `vs_endpoint` | `agentbench_vs_endpoint` | Vector Search endpoint name (`01` only) |
-| `sql_warehouse_id` | `9f4807aa9999e7f4` | Genie / SQL API (`02` only) |
+| `vs_endpoint` / `vector_search_endpoint` | `agentbench_vs_endpoint` | Vector Search endpoint name; [`01_vector_indexes.py`](../notebooks/00_setup/01_vector_indexes.py) creates it if missing |
+| `sql_warehouse_id` | set per workspace | Genie, statement execution, R-03 `genie_config` lookup — see `variables.yml` |
+| `metagen_install_source` | `...@de` | dbxmetagen pip install in metagen notebooks |
+| `grant_principal` | empty optional | UC grants for the app SP; empty skips [`05_grant_permissions.py`](../notebooks/00_setup/05_grant_permissions.py) |
 
-Align widgets across all five runs so paths resolve consistently.
+Align widgets across the core setup notebooks and metagen tasks so paths resolve consistently.
 
 ---
 
@@ -65,9 +67,9 @@ Align widgets across all five runs so paths resolve consistently.
 
 Run **in this order**. Do not skip dependency steps.
 
-1. **`00_data_generation.py`** — Creates catalog (if needed), schema, and **all six core tables**. Nothing else in Phase 0 is meaningful without this.
-2. **`01_vector_indexes.py`** — Depends on **`protocol_amendments`** (and related trial dimensions). Creates endpoint (if missing), enrichment/chunk prep tables, and **four** Delta Sync indexes.
-3. **`02_genie_spaces.py`** — **Manual UI steps first** (space creation, table attachment, instructions). Then run API verification cells. Depends on **all six** clinical tables being queryable from the chosen warehouse.
+1. **`00_data_generation.py`** — Creates **schema** and **all six core tables** (catalog must **already exist** — this notebook does not create catalogs). Nothing else in Phase 0 is meaningful without this.
+2. **`01_vector_indexes.py`** — Depends on **`protocol_amendments`** (and related trial dimensions). **Creates** the Vector Search endpoint if missing (with wait/retry), enrichment/chunk prep tables, and **four** Delta Sync indexes (with backoff and readiness polling).
+3. **Genie analytics** — Run **`metagen_pipeline/01`** through **`05`** (or bundle **`metagen_01`**–**`metagen_05`**), then **`07_persist_genie_config`** (or **`persist_genie_config`**) to MERGE `space_id` into `{catalog}.{schema}.genie_config` for `genie_trials_analytics`. Depends on clinical tables, warehouse, and UC volume for exports. See `dbxmetagen/examples/integration/README.md`.
 4. **`03_uc_functions.py`** — Depends on **all six** tables (functions embed SQL against them). Re-runnable (`CREATE OR REPLACE FUNCTION`).
 5. **`04_eval_dataset.py`** — Creates **`{catalog}.evals`** schema and **`eval_dataset_v1`**. Depends on catalog + knowledge of table names for embedded SQL in L1/L2 rows.
 
@@ -116,16 +118,15 @@ Adjust `agentbench` / `clinical_trials` if you overrode widgets.
 
 ---
 
-### `02_genie_spaces.py`
+### Genie analytics (`metagen_pipeline/` + `07_persist_genie_config`)
 
 **Verify:**
 
-- **`genie_trials_analytics`** space exists with tables: `trials`, `patients`, `adverse_events`, `lab_results`.
-- **`genie_operations`** space exists with tables: `site_performance`, `protocol_amendments` (metadata as documented).
-- **Instructions** (example SQL) pasted per the notebook’s templates.
-- **API verification:** run the notebook’s test calls; both spaces return sensible completions for **structured** test questions (counts, filters, aggregates).
+- **`genie_trials_analytics`** Genie space exists (title pattern from integration notebooks) and **`genie_config`** has a row with `space_name = 'genie_trials_analytics'` after **`07_persist_genie_config`**.
+- **API:** `WorkspaceClient().genie` smoke query returns completions for structured questions (counts, filters).
+- **`genie_operations`** (second space): create manually in Genie UI if you still need the original two-space layout for R-04 / R-05 / R-09.
 
-**Failure to fix here** breaks R-03, R-04, R-05, R-09 later.
+**Failure to configure analytics** breaks R-03 and downstream Genie-dependent approaches.
 
 ---
 

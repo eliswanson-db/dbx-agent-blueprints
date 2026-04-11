@@ -1,8 +1,9 @@
 # Databricks notebook source
 # MAGIC %md
-# MAGIC # 04 — AgentBench evaluation dataset (200 questions, 4 tiers)
+# MAGIC # 04 — AgentBench evaluation dataset (4 tiers, configurable size)
 # MAGIC
-# MAGIC This notebook materializes **`{catalog}.evals.eval_dataset_v1`**: 200 natural-language questions (50 per tier) aligned to the synthetic **clinical_trials** schema from `00_data_generation`.
+# MAGIC This notebook materializes **`{catalog}.evals.eval_dataset_v1`**: natural-language questions aligned to the synthetic **clinical_trials** schema from `00_data_generation`.
+# MAGIC **Default:** 50 L1 + 50 L2 + 50 L3 + **40 L4 = 190 rows** (lighter smoke run). Set widget **L4 hybrid count** to **50** for the full **200**-question benchmark when ready.
 # MAGIC
 # MAGIC | Tier | Name | Skill tested |
 # MAGIC |------|------|----------------|
@@ -15,23 +16,38 @@
 
 # COMMAND ----------
 
-# MAGIC %pip install -U -qqqq databricks-sdk mlflow
+# MAGIC %pip install -U -qqqq 'typing_extensions>=4.12.1' databricks-sdk mlflow
 
 # COMMAND ----------
+
+# Newer pydantic (pulled by mlflow 3.x) needs Sentinel from typing_extensions; DBR 16.x may ship an older copy on sys.path.
+dbutils.library.restartPython()
+
+# COMMAND ----------
+
+import os
 
 dbutils.widgets.text("catalog", "agentbench", "Catalog")
 dbutils.widgets.text("schema", "clinical_trials", "Schema")
 dbutils.widgets.text("llm_endpoint", "databricks-meta-llama-3-3-70b-instruct", "LLM Endpoint")
+dbutils.widgets.dropdown(
+    "l4_question_count",
+    os.getenv("EVAL_L4_QUESTION_COUNT", "40"),
+    ["40", "50"],
+    "L4 hybrid count (40=smoke, 50=full 200-Q benchmark)",
+)
 
 catalog = dbutils.widgets.get("catalog").strip()
 schema = dbutils.widgets.get("schema").strip()
 llm_endpoint = dbutils.widgets.get("llm_endpoint").strip()
+l4_question_count = int(dbutils.widgets.get("l4_question_count").strip())
 
 if not catalog:
     raise ValueError("catalog widget must be non-empty")
 
 spark.sql(f"CREATE SCHEMA IF NOT EXISTS `{catalog}`.`evals`")
 
+# No column DEFAULTs: Delta requires delta.feature.allowColumnDefaults on the table first.
 spark.sql(f"""
 CREATE TABLE IF NOT EXISTS `{catalog}`.`evals`.`benchmark_results` (
   approach STRING,
@@ -41,7 +57,7 @@ CREATE TABLE IF NOT EXISTS `{catalog}`.`evals`.`benchmark_results` (
   run_id STRING,
   latency_ms DOUBLE,
   token_count INT,
-  created_at TIMESTAMP DEFAULT current_timestamp()
+  created_at TIMESTAMP
 )
 USING DELTA
 COMMENT 'Benchmark evaluation scores written by the AgentBench app'
@@ -89,7 +105,7 @@ def ct(catalog: str, schema: str) -> str:
     return f"`{catalog}`.`{schema}`"
 
 
-def build_rows(catalog: str, schema: str) -> list[dict]:
+def build_rows(catalog: str, schema: str, l4_limit: int = 40) -> list[dict]:
     c = ct(catalog, schema)
     rows: list[dict] = []
 
@@ -1050,17 +1066,73 @@ def build_rows(catalog: str, schema: str) -> list[dict]:
           "RAG: safety amendment rationale in Phase IV context",
           "Cross-phase safety comparison plus post-marketing safety narrative"],
          ["adverse_events", "patients", "trials", "protocol_amendments"], "paraphrased"),
+        # Additional hybrid (10) — default slice uses first 40 L4; set l4_question_count=50 for full 200-Q set
+        ("Which trial sites in Canada show elevated protocol deviations, and what Canadian regulatory amendments reference those sites?",
+         ["SQL: site_performance filtered by country with deviation metrics",
+          "RAG: administrative amendment rationale for Canadian regulatory context",
+          "Site-level SQL plus jurisdiction-specific amendment text"],
+         ["site_performance", "trials", "protocol_amendments"], "direct"),
+        ("What is the correlation between mean lab_result abnormality rates and amendment frequency per trial?",
+         ["SQL: join lab_results aggregates to protocol_amendments counts per trial",
+          "RAG: amendment rationale when labs triggered protocol updates",
+          "Correlation framing requires both structured metrics and narrative"],
+         ["lab_results", "patients", "trials", "protocol_amendments"], "jargon"),
+        ("For GBM trials specifically, how do PFS outcomes relate to documented safety amendments about CNS monitoring?",
+         ["SQL: patients/trials filtered to GBM indication with PFS metrics",
+          "RAG: safety amendments on CNS imaging or neurological monitoring",
+          "Indication-specific survival plus CNS safety narrative"],
+         ["patients", "trials", "protocol_amendments"], "paraphrased"),
+        ("Which trials combine high screen failure with low enrollment rate, and what eligibility amendments were written to widen inclusion?",
+         ["SQL: site_performance metrics identifying poor-recruiting trials",
+          "RAG: eligibility amendment text broadening inclusion criteria",
+          "Operational SQL plus inclusion-criteria narrative"],
+         ["site_performance", "trials", "protocol_amendments"], "direct"),
+        ("How do Grade 3+ infection-related AEs cluster by trial phase, and what infectious-disease amendments updated prophylaxis rules?",
+         ["SQL: adverse_events filtered to infection SOC or terms by phase",
+          "RAG: safety amendments on antimicrobial prophylaxis",
+          "AE stratification plus prophylaxis protocol changes"],
+         ["adverse_events", "patients", "trials", "protocol_amendments"], "direct"),
+        ("Among patients with elevated creatinine at baseline, how does OS compare to those without, and what renal eligibility amendments apply?",
+         ["SQL: lab_results creatinine join patients survival stratified by baseline renal function",
+          "RAG: eligibility amendments on creatinine clearance cutoffs",
+          "Lab-based cohort SQL plus renal eligibility narrative"],
+         ["lab_results", "patients", "trials", "protocol_amendments"], "paraphrased"),
+        ("What fraction of protocol amendments are 'Safety Update' type per sponsor, and how do those sponsors' AE severity profiles differ?",
+         ["SQL: protocol_amendments counts by type and sponsor joined to AE aggregates",
+          "RAG: safety update amendment rationale text",
+          "Structured amendment taxonomy plus sponsor AE comparison"],
+         ["protocol_amendments", "trials", "adverse_events", "patients"], "ambiguous"),
+        ("For trials using biomarker stratification, what is the difference in median PFS between strata, and what endpoint amendments discuss biomarker-driven analyses?",
+         ["SQL: patients/trials with has_biomarker_stratification and PFS by stratum",
+          "RAG: endpoint amendments on biomarker subgroup reporting",
+          "Subgroup survival SQL plus statistical analysis narrative"],
+         ["patients", "trials", "protocol_amendments"], "direct"),
+        ("Which site countries have the highest median data_query_rate, and what data-management amendments describe query reduction initiatives?",
+         ["SQL: site_performance grouped by country with median data_query_rate",
+          "RAG: administrative amendments on data quality or query management",
+          "Country-level operational metric plus DM initiative narrative"],
+         ["site_performance", "trials", "protocol_amendments"], "paraphrased"),
+        ("How do amendment version_numbers accumulate over calendar time for long-running trials, and what do later amendments say about cumulative protocol drift?",
+         ["SQL: protocol_amendments version_number and dates by trial over time",
+          "RAG: amendment rationale referencing cumulative changes or drift control",
+          "Temporal SQL on amendments plus drift narrative"],
+         ["protocol_amendments", "trials"], "jargon"),
     ]
-    for i, (q, facts, tables, style) in enumerate(l4_data, 1):
+    if l4_limit not in (40, 50):
+        raise ValueError(f"l4_limit must be 40 or 50, got {l4_limit}")
+    if len(l4_data) < l4_limit:
+        raise ValueError(f"l4_data has {len(l4_data)} rows; need at least {l4_limit}")
+    l4_use = l4_data[:l4_limit]
+    for i, (q, facts, tables, style) in enumerate(l4_use, 1):
         add("L4", i, q, facts, None, tables,
             "L4 hybrid: requires SQL for cohort identification and RAG for amendment narrative; neither alone suffices.", style)
 
-    assert len([r for r in rows if r["tier"] == "L4"]) == 50
-    assert len(rows) == 200
+    assert len([r for r in rows if r["tier"] == "L4"]) == l4_limit
+    assert len(rows) == 150 + l4_limit
     return rows
 
 
-rows = build_rows(catalog, schema)
+rows = build_rows(catalog, schema, l4_limit=l4_question_count)
 df = spark.createDataFrame([Row(**r) for r in rows], schema=eval_schema)
 
 # COMMAND ----------
@@ -1107,6 +1179,7 @@ print(f"Wrote {df.count()} rows to {out_tbl}")
 
 # COMMAND ----------
 
+mlflow.set_tracking_uri("databricks")
 mlflow.set_experiment(f"/Shared/{catalog}_agentbench_datasets")
 
 with mlflow.start_run(run_name="eval_dataset_v1_register"):

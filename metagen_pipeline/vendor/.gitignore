@@ -1,0 +1,2 @@
+# Drop a wheel from `uv build` / `pip wheel` here for reproducible installs; optional.
+*.whl

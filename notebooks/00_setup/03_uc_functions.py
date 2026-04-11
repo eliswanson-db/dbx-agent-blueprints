@@ -13,7 +13,7 @@
 
 # COMMAND ----------
 
-dbutils.widgets.text("catalog", "agentbench", "Catalog")
+dbutils.widgets.text("catalog", "eswanson_demo", "Catalog")
 dbutils.widgets.text("schema", "clinical_trials", "Schema")
 
 catalog = dbutils.widgets.get("catalog").strip()
@@ -502,7 +502,12 @@ ae_json = spark.sql(
 ).collect()[0]["ae_json"]
 
 print("get_ae_summary sample (grade_threshold=3):")
-print(json.dumps(json.loads(ae_json), indent=2))
+if ae_json is None:
+    print(
+        "NULL returned (Python UDF may have failed silently or is unsupported on this cluster runtime)."
+    )
+else:
+    print(json.dumps(json.loads(ae_json), indent=2))
 
 # COMMAND ----------
 

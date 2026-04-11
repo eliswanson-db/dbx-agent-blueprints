@@ -1,0 +1,38 @@
+# Jobs-only bundle: use when the workspace has reached the Databricks Apps limit
+# or you only need notebooks + jobs (no App resource).
+#   databricks bundle deploy -t dev --profile YOUR_PROFILE -f databricks.jobs.yml
+bundle:
+  name: agentbench-jobs
+
+include:
+  - resources/variables.yml
+  - resources/jobs.yml
+
+sync:
+  include:
+    - app.yaml
+    - requirements.txt
+    - pyproject.toml
+    - backend/**
+    - frontend/dist/**
+    - agents/**
+    - notebooks/**
+    - metagen_pipeline/**
+    - configurations/**
+
+targets:
+  dev:
+    mode: development
+    default: true
+    workspace:
+      host: https://fe-vm-vdm-classic-q6xfh3.cloud.databricks.com/
+    variables:
+      catalog: eswanson_demo
+
+  prod:
+    mode: production
+    workspace:
+      host: https://e2-demo-field-eng.cloud.databricks.com/
+    variables:
+      catalog: agentbench_prod
+      schema: clinical_trials

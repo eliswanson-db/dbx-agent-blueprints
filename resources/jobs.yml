@@ -1,11 +1,25 @@
+# Notebook base_parameters use ${var.*}; those substitute when you `bundle deploy`, not on `bundle run --var`.
 resources:
   jobs:
     agentbench_setup:
       name: "[${bundle.target}] AgentBench - Data Foundation Setup"
+      environments:
+        - environment_key: default
+          spec:
+            client: "1"
+      # Metagen notebooks pip-install dbxmetagen at runtime. DBR cluster keeps the install
+      # deterministic and avoids serverless cold-start overhead for the multi-step pipeline.
+      job_clusters:
+        - job_cluster_key: metagen_cluster
+          new_cluster:
+            spark_version: 16.4.x-scala2.12
+            node_type_id: ${var.cluster_node_type}
+            num_workers: 2
+            data_security_mode: SINGLE_USER
       tasks:
         - task_key: data_generation
           notebook_task:
-            notebook_path: notebooks/00_setup/00_data_generation.py
+            notebook_path: ../notebooks/00_setup/00_data_generation.py
             base_parameters:
               catalog: ${var.catalog}
               schema: ${var.schema}
@@ -19,121 +33,174 @@ resources:
           depends_on:
             - task_key: data_generation
           notebook_task:
-            notebook_path: notebooks/00_setup/01_vector_indexes.py
+            notebook_path: ../notebooks/00_setup/01_vector_indexes.py
             base_parameters:
               catalog: ${var.catalog}
               schema: ${var.schema}
-          new_cluster:
-            spark_version: 16.4.x-scala2.12
-            node_type_id: ${var.cluster_node_type}
-            num_workers: 1
-            data_security_mode: SINGLE_USER
+              vs_endpoint: ${var.vector_search_endpoint}
+          environment_key: default
 
-        - task_key: genie_spaces
+        - task_key: metagen_01_generate_metadata
           depends_on:
             - task_key: data_generation
           notebook_task:
-            notebook_path: notebooks/00_setup/02_genie_spaces.py
+            notebook_path: ../metagen_pipeline/01_generate_metadata.py
             base_parameters:
-              catalog: ${var.catalog}
-              schema: ${var.schema}
-              sql_warehouse_id: ${var.sql_warehouse_id}
-          new_cluster:
-            spark_version: 16.4.x-scala2.12
-            node_type_id: ${var.cluster_node_type}
-            num_workers: 0
-            data_security_mode: SINGLE_USER
+              catalog_name: ${var.catalog}
+              schema_name: ${var.schema}
+              volume_name: ${var.volume_name}
+              table_names: ${var.metagen_table_names}
+              model_endpoint: ${var.metagen_model_endpoint}
+              mode: ${var.metagen_mode}
+              install_source: ${var.metagen_install_source}
+              max_total_tables: ${var.metagen_max_tables}
+          job_cluster_key: metagen_cluster
+
+        - task_key: metagen_02_build_knowledge_bases
+          depends_on:
+            - task_key: metagen_01_generate_metadata
+          notebook_task:
+            notebook_path: ../metagen_pipeline/02_build_knowledge_bases.py
+            base_parameters:
+              catalog_name: ${var.catalog}
+              schema_name: ${var.schema}
+              install_source: ${var.metagen_install_source}
+          job_cluster_key: metagen_cluster
+
+        - task_key: metagen_03_build_analytics
+          depends_on:
+            - task_key: metagen_02_build_knowledge_bases
+          notebook_task:
+            notebook_path: ../metagen_pipeline/03_build_analytics.py
+            base_parameters:
+              catalog_name: ${var.catalog}
+              schema_name: ${var.schema}
+              ontology_bundle: ${var.metagen_ontology_bundle}
+              model_endpoint: ${var.metagen_model_endpoint}
+              install_source: ${var.metagen_install_source}
+          job_cluster_key: metagen_cluster
+
+        - task_key: metagen_04_generate_semantic_layer
+          depends_on:
+            - task_key: metagen_02_build_knowledge_bases
+          notebook_task:
+            notebook_path: ../metagen_pipeline/04_generate_semantic_layer.py
+            base_parameters:
+              catalog_name: ${var.catalog}
+              schema_name: ${var.schema}
+              model_endpoint: ${var.metagen_model_endpoint}
+              install_source: ${var.metagen_install_source}
+          job_cluster_key: metagen_cluster
+
+        - task_key: metagen_05_create_genie_space
+          depends_on:
+            - task_key: metagen_03_build_analytics
+            - task_key: metagen_04_generate_semantic_layer
+          notebook_task:
+            notebook_path: ../metagen_pipeline/05_create_genie_space.py
+            base_parameters:
+              catalog_name: ${var.catalog}
+              schema_name: ${var.schema}
+              volume_name: ${var.volume_name}
+              table_names: ${var.metagen_table_names}
+              model_endpoint: ${var.metagen_model_endpoint}
+              warehouse_id: ${var.sql_warehouse_id}
+              max_tables_per_space: ${var.genie_max_tables}
+              install_source: ${var.metagen_install_source}
+              max_total_tables: ${var.metagen_max_tables}
+          job_cluster_key: metagen_cluster
+
+        - task_key: persist_genie_config
+          depends_on:
+            - task_key: metagen_05_create_genie_space
+          notebook_task:
+            notebook_path: ../notebooks/00_setup/07_persist_genie_config.py
+            base_parameters:
+              catalog_name: ${var.catalog}
+              schema_name: ${var.schema}
+          environment_key: default
 
         - task_key: uc_functions
           depends_on:
             - task_key: data_generation
           notebook_task:
-            notebook_path: notebooks/00_setup/03_uc_functions.py
+            notebook_path: ../notebooks/00_setup/03_uc_functions.py
             base_parameters:
               catalog: ${var.catalog}
               schema: ${var.schema}
-          new_cluster:
-            spark_version: 16.4.x-scala2.12
-            node_type_id: ${var.cluster_node_type}
-            num_workers: 1
-            data_security_mode: SINGLE_USER
+          environment_key: default
 
         - task_key: eval_dataset
           depends_on:
             - task_key: data_generation
           notebook_task:
-            notebook_path: notebooks/00_setup/04_eval_dataset.py
+            notebook_path: ../notebooks/00_setup/04_eval_dataset.py
             base_parameters:
               catalog: ${var.catalog}
               schema: ${var.schema}
-          new_cluster:
-            spark_version: 16.4.x-scala2.12
-            node_type_id: ${var.cluster_node_type}
-            num_workers: 1
-            data_security_mode: SINGLE_USER
+              l4_question_count: ${var.eval_l4_question_count}
+          environment_key: default
 
         - task_key: grant_permissions
           depends_on:
             - task_key: eval_dataset
             - task_key: uc_functions
-            - task_key: genie_spaces
+            - task_key: persist_genie_config
           notebook_task:
-            notebook_path: notebooks/00_setup/05_grant_permissions.py
+            notebook_path: ../notebooks/00_setup/05_grant_permissions.py
             base_parameters:
               catalog: ${var.catalog}
               schema: ${var.schema}
-          new_cluster:
-            spark_version: 16.4.x-scala2.12
-            node_type_id: ${var.cluster_node_type}
-            num_workers: 0
-            data_security_mode: SINGLE_USER
+              principal: ${var.grant_principal}
+          environment_key: default
 
     agentbench_deploy_endpoints:
       name: "[${bundle.target}] AgentBench - Deploy Serving Endpoints"
+      environments:
+        - environment_key: default
+          spec:
+            client: "1"
       tasks:
         - task_key: deploy_endpoints
           notebook_task:
-            notebook_path: notebooks/00_setup/06_deploy_endpoints.py
+            notebook_path: ../notebooks/00_setup/06_deploy_endpoints.py
             base_parameters:
               catalog: ${var.catalog}
               schema: ${var.schema}
               approaches: ${var.deploy_approaches}
               sql_warehouse_id: ${var.sql_warehouse_id}
-          new_cluster:
-            spark_version: 16.4.x-scala2.12
-            node_type_id: ${var.cluster_node_type}
-            num_workers: 0
-            data_security_mode: SINGLE_USER
+          environment_key: default
 
     agentbench_benchmark:
       name: "[${bundle.target}] AgentBench - Full Benchmark Run"
+      environments:
+        - environment_key: default
+          spec:
+            client: "1"
       tasks:
         - task_key: run_benchmark
           notebook_task:
-            notebook_path: notebooks/evals/E02_run_full_benchmark.py
+            notebook_path: ../notebooks/evals/E02_run_full_benchmark.py
             base_parameters:
               catalog: ${var.catalog}
               schema: ${var.schema}
               mode: ${var.benchmark_mode}
-              approaches: ${var.deploy_approaches}
-          new_cluster:
-            spark_version: 16.4.x-scala2.12
-            node_type_id: ${var.cluster_node_type}
-            num_workers: 2
-            data_security_mode: SINGLE_USER
+              approaches: ${var.benchmark_approaches}
+          environment_key: default
 
     agentbench_quick_test:
       name: "[${bundle.target}] AgentBench - Quick Test (3 approaches x 5 questions)"
+      environments:
+        - environment_key: default
+          spec:
+            client: "1"
       tasks:
         - task_key: run_quick_test
           notebook_task:
-            notebook_path: notebooks/evals/E02_run_full_benchmark.py
+            notebook_path: ../notebooks/evals/E02_run_full_benchmark.py
             base_parameters:
               catalog: ${var.catalog}
               schema: ${var.schema}
               mode: quick_test
-          new_cluster:
-            spark_version: 16.4.x-scala2.12
-            node_type_id: ${var.cluster_node_type}
-            num_workers: 1
-            data_security_mode: SINGLE_USER
+              quick_test_preset: ${var.quick_test_preset}
+          environment_key: default

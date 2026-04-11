@@ -156,6 +156,18 @@ export function getEvalDataset(tier?: string): Promise<EvalQuestion[]> {
   return apiFetch<EvalQuestion[]>(`/eval/dataset${q}`);
 }
 
+export type MlflowUiConfig = {
+  databricks_host: string;
+  experiments_base: string;
+  default_experiment_path: string;
+  default_experiment_url: string;
+  traces_base: string;
+};
+
+export function fetchMlflowConfig(): Promise<MlflowUiConfig> {
+  return apiFetch<MlflowUiConfig>("/config/mlflow");
+}
+
 export function getEvalScores(
   approach?: string,
   tier?: string,

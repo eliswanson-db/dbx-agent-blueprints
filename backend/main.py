@@ -6,7 +6,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
-from backend.routers import approaches, chat, benchmark, traces, eval_dataset
+from backend.routers import approaches, chat, benchmark, traces, eval_dataset, config
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -38,6 +38,7 @@ api_app.include_router(chat.router)
 api_app.include_router(benchmark.router)
 api_app.include_router(traces.router)
 api_app.include_router(eval_dataset.router)
+api_app.include_router(config.router)
 
 app.mount("/api", api_app)
 

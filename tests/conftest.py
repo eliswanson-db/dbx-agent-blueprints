@@ -1,8 +1,62 @@
 """Shared test fixtures for AgentBench."""
 import sys
+import types
 from unittest.mock import MagicMock
 
 import pytest
+
+
+def _install_mlflow_stub():
+    """Minimal mlflow + genai.scorers + genai.judges + metrics so backend.scorers.registry imports."""
+    if "mlflow" in sys.modules and getattr(sys.modules["mlflow"], "_agentbench_stub", False):
+        return
+    m = types.ModuleType("mlflow")
+    m._agentbench_stub = True
+    m.get_trace = MagicMock()
+    m.get_experiment_by_name = MagicMock()
+    m.search_traces = MagicMock()
+    m.MlflowClient = MagicMock()
+    m.set_experiment = MagicMock()
+    m.start_run = MagicMock()
+    m.log_param = MagicMock()
+    sys.modules["mlflow"] = m
+    genai_mod = types.ModuleType("mlflow.genai")
+    genai_mod.evaluate = MagicMock()
+    sys.modules["mlflow.genai"] = genai_mod
+    m.genai = genai_mod
+    scorers = types.ModuleType("mlflow.genai.scorers")
+    for name in (
+        "Correctness",
+        "RelevanceToQuery",
+        "RetrievalGroundedness",
+        "RetrievalRelevance",
+        "ToolCallCorrectness",
+        "ToolCallEfficiency",
+        "Safety",
+    ):
+        setattr(scorers, name, type(name, (), {}))
+    sys.modules["mlflow.genai.scorers"] = scorers
+    judges_mod = types.ModuleType("mlflow.genai.judges")
+
+    def make_judge(**kwargs):
+        mock = MagicMock()
+        mock.name = kwargs.get("name", "unknown")
+        return mock
+
+    judges_mod.make_judge = make_judge
+    sys.modules["mlflow.genai.judges"] = judges_mod
+    metrics = types.ModuleType("mlflow.metrics")
+
+    def make_genai_metric(**kwargs):
+        mock = MagicMock()
+        mock.name = kwargs.get("name", "unknown")
+        return mock
+
+    metrics.make_genai_metric = make_genai_metric
+    sys.modules["mlflow.metrics"] = metrics
+
+
+_install_mlflow_stub()
 
 # Stub heavy Databricks/Spark imports for unit tests
 STUB_MODULES = [
@@ -15,9 +69,6 @@ STUB_MODULES = [
     "databricks.sdk.service.serving",
     "databricks.vector_search",
     "databricks.vector_search.client",
-    "mlflow",
-    "mlflow.genai",
-    "mlflow.genai.scorers",
     "mlflow.data",
     "dbldatagen",
 ]

@@ -1,5 +1,7 @@
+# Superseded by pyproject.toml + uv. Kept for ad-hoc pip installs in notebooks if needed.
 mlflow>=2.19.0
 databricks-sdk>=0.38.0
+sqlparse>=0.5.0
 pydantic>=2.10.0
 fastapi>=0.115.0
 uvicorn>=0.32.0

@@ -9,7 +9,7 @@ variables:
 
   sql_warehouse_id:
     description: SQL Warehouse ID for queries and Genie
-    default: "9f4807aa9999e7f4"
+    default: "3abb59fcfb739e0d"
 
   vector_search_endpoint:
     description: Vector Search endpoint name
@@ -28,5 +28,64 @@ variables:
     default: full
 
   deploy_approaches:
-    description: "Comma-separated approach IDs to deploy as serving endpoints"
-    default: "R01,R02,R03"
+    description: "Comma-separated short_ids to deploy — includes R02/R04/R09 retrieval triplet + R02 vs A02 showcase"
+    default: "R01,R02,R03,R04,R09,A01,A02,A04"
+
+  benchmark_approaches:
+    description: >-
+      Comma-separated short_ids for the agentbench_benchmark job (E-02 only). Independent of deploy_approaches:
+      deploy every endpoint you need; benchmark a subset to save time and cost. Default matches deploy_approaches
+      for a full run; override e.g. to R02,A02 for a narrow E2E check.
+    default: "R01,R02,R03,R04,R09,A01,A02,A04"
+
+  quick_test_preset:
+    description: "E-02 preset when mode=quick_test and approaches is blank: default (R02,A02,R03) or retrieval_triplet (R02,R04,R09)"
+    default: "default"
+
+  volume_name:
+    description: UC Volume for dbxmetagen DDL and Genie exports (must exist under catalog schema)
+    default: agentbench_metadata
+
+  grant_principal:
+    description: >-
+      UC principal name for the Databricks App (or user) to receive SELECT/EXECUTE/MODIFY grants.
+      Leave empty to skip grant_permissions (setup job still succeeds).
+    default: ""
+
+  metagen_install_source:
+    description: >-
+      pip install spec for dbxmetagen. Use "auto" (default): bundled wheel in metagen_pipeline/vendor/ if present,
+      else GitHub zip of tag v0.8.5. To follow a branch instead, set this to the branch zip URL, e.g.
+      https://github.com/databricks-industry-solutions/dbxmetagen/archive/refs/heads/releases/0.8.x.zip
+    default: "auto"
+
+  metagen_model_endpoint:
+    description: LLM endpoint for dbxmetagen metadata and Genie agent
+    default: databricks-claude-sonnet-4-6
+
+  metagen_mode:
+    description: dbxmetagen mode for step 01 (comment, pi, domain)
+    default: comment
+
+  metagen_ontology_bundle:
+    description: Ontology bundle for step 03 (general, healthcare, ...)
+    default: healthcare
+
+  metagen_table_names:
+    description: >-
+      Default: six clinical trial FQNs (${var.catalog}.${var.schema}.trials, patients, adverse_events,
+      lab_results, protocol_amendments, site_performance). Set empty string to use catalog.schema.*
+      wildcards in metagen notebooks 01/05 (higher cost; may include non-clinical tables).
+    default: "${var.catalog}.${var.schema}.trials,${var.catalog}.${var.schema}.patients,${var.catalog}.${var.schema}.adverse_events,${var.catalog}.${var.schema}.lab_results,${var.catalog}.${var.schema}.protocol_amendments,${var.catalog}.${var.schema}.site_performance"
+
+  metagen_max_tables:
+    description: Safety cap for resolved table count (metagen 01 and 05)
+    default: "100"
+
+  genie_max_tables:
+    description: Max tables per Genie space (splitting)
+    default: "25"
+
+  eval_l4_question_count:
+    description: "L4 rows in eval_dataset_v1 (40 = smoke 190 total Qs, 50 = full 200)"
+    default: "40"

@@ -5,11 +5,10 @@ import logging
 from typing import Optional
 from fastapi import APIRouter, BackgroundTasks
 
-from backend.models.schemas import BenchmarkRequest, BenchmarkJobStatus, BenchmarkResult
+from backend.models.schemas import BenchmarkRequest, BenchmarkJobStatus
 from backend.services.mlflow_client import get_benchmark_results
 from backend.services.approach_registry import get_approach, get_endpoint_name
 from backend.services.databricks_client import get_workspace_client, execute_sql
-
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/benchmark", tags=["benchmark"])
 
@@ -22,24 +21,34 @@ _schema_migrated = False
 
 
 def _build_predict_fn(endpoint_name: str):
-    """Build a predict_fn that calls a serving endpoint for mlflow.genai.evaluate.
-    Also appends per-call latency/tokens to _call_metrics."""
+    """Build a predict_fn for mlflow.genai.evaluate.
+
+    Parameter name must be ``question`` to match eval rows ``{"inputs": {"question": ...}}``.
+    """
     from databricks.sdk.service.serving import ChatMessage, ChatMessageRole
 
     w = get_workspace_client()
 
-    def predict_fn(question: str) -> dict:
+    def predict_fn(question):
+        if isinstance(question, dict):
+            q = str(question.get("question", "") or "")
+        else:
+            q = str(question)
         t0 = time.perf_counter()
         resp = w.serving_endpoints.query(
             name=endpoint_name,
-            messages=[ChatMessage(role=ChatMessageRole.USER, content=question)],
+            messages=[ChatMessage(role=ChatMessageRole.USER, content=q)],
         )
         latency_ms = (time.perf_counter() - t0) * 1000
         answer = resp.choices[0].message.content if resp.choices else ""
-        trace_id = getattr(resp, "databricks_output", {}).get("trace", {}).get("trace_id")
+        trace_id = None
+        do = getattr(resp, "databricks_output", None)
+        if isinstance(do, dict):
+            tr = do.get("trace") or {}
+            trace_id = tr.get("trace_id") if isinstance(tr, dict) else None
         tokens = getattr(resp, "usage", None)
         token_count = (tokens.total_tokens if tokens else 0) if tokens else 0
-        _call_metrics.append({"question": question, "latency_ms": latency_ms, "token_count": token_count})
+        _call_metrics.append({"question": q, "latency_ms": latency_ms, "token_count": token_count})
         return {
             "answer": answer,
             "trace_id": trace_id,
@@ -72,6 +81,7 @@ def _ensure_benchmark_schema():
         execute_sql(f"ALTER TABLE {table} ADD COLUMNS (token_count INT)")
     _schema_migrated = True
 
+
 def _write_results(results: list[dict], run_id: str):
     """Write benchmark results to Delta via INSERT."""
     if not results:
@@ -96,13 +106,16 @@ def _write_results(results: list[dict], run_id: str):
 
 def _run_benchmark_job(job_id: str, approaches: list[str], dataset_version: str,
                        tiers: list[str] | None = None, max_questions: int | None = None):
-    """Background task: run mlflow.genai.evaluate per approach and write results."""
+    """Background task: run mlflow.genai.evaluate per approach (E-01 scorer parity) and write results."""
     import mlflow
-    from mlflow.genai.scorers import Correctness, RelevanceToQuery, Safety
+    from backend.scorers.registry import get_scorers, scorer_names_for_approach, judge_model_uri
+    from mlflow.environment_variables import MLFLOW_GENAI_EVAL_SKIP_TRACE_VALIDATION
+
+    os.environ["MLFLOW_GENAI_EVAL_SKIP_TRACE_VALIDATION"] = "true"
+    MLFLOW_GENAI_EVAL_SKIP_TRACE_VALIDATION.set(True)
 
     _jobs[job_id]["status"] = "running"
     _jobs[job_id]["progress"] = 0.0
-    scorers = [Correctness(), RelevanceToQuery(), Safety()]
 
     eval_rows = _load_eval_dataset(tiers)
     if not eval_rows:
@@ -125,23 +138,35 @@ def _run_benchmark_job(job_id: str, approaches: list[str], dataset_version: str,
             item["expectations"] = {"expected_response": gold}
         eval_data.append(item)
 
+    get_workspace_client().workspace.mkdirs("/Shared/agentbench")
+
     all_results = []
     total = len(approaches)
     q_to_tier = {r.get("question", ""): r.get("tier", "all") for r in eval_rows}
 
     for i, approach_id in enumerate(approaches):
         endpoint = get_endpoint_name(approach_id)
-        if not endpoint:
+        approach_obj = get_approach(approach_id)
+        short_id = approach_obj.short_id if approach_obj else ""
+        if not endpoint or not short_id:
             logger.warning("Skipping unknown approach: %s", approach_id)
             continue
 
-        logger.info("Benchmarking %s (%s) [%d/%d]", approach_id, endpoint, i + 1, total)
+        scorers = get_scorers(short_id)
+        manifest = scorer_names_for_approach(short_id)
+
+        logger.info("Benchmarking %s (%s) [%d/%d] scorers=%s", approach_id, endpoint, i + 1, total, manifest)
         _call_metrics.clear()
         predict_fn = _build_predict_fn(endpoint)
 
         try:
-            mlflow.set_experiment(f"/Shared/agentbench/benchmark_{approach_id}")
+            mlflow.set_experiment(f"/Shared/agentbench/benchmark_{short_id}")
             with mlflow.start_run(run_name=f"benchmark_{approach_id}_{job_id[:8]}") as run:
+                mlflow.log_param("approach_id", approach_id)
+                mlflow.log_param("short_id", short_id)
+                mlflow.log_param("dataset_version", dataset_version)
+                mlflow.log_param("judge_model", judge_model_uri())
+                mlflow.log_param("scorer_manifest", ",".join(manifest))
                 results = mlflow.genai.evaluate(
                     data=eval_data,
                     predict_fn=predict_fn,
@@ -155,13 +180,13 @@ def _run_benchmark_job(job_id: str, approaches: list[str], dataset_version: str,
 
                 for scorer_name, value in (results.metrics or {}).items():
                     all_results.append({
-                        "approach": approach_id, "tier": "all", "scorer": scorer_name,
+                        "approach": short_id, "tier": "all", "scorer": scorer_name,
                         "score": float(value) if value is not None else 0.0,
                         "latency_ms": mean_lat, "token_count": int(mean_tok),
                     })
-                all_results.append({"approach": approach_id, "tier": "all", "scorer": "latency_ms_mean",
+                all_results.append({"approach": short_id, "tier": "all", "scorer": "latency_ms_mean",
                                     "score": mean_lat, "latency_ms": mean_lat, "token_count": int(mean_tok)})
-                all_results.append({"approach": approach_id, "tier": "all", "scorer": "token_count_mean",
+                all_results.append({"approach": short_id, "tier": "all", "scorer": "token_count_mean",
                                     "score": mean_tok, "latency_ms": mean_lat, "token_count": int(mean_tok)})
 
                 from collections import defaultdict
@@ -173,14 +198,14 @@ def _run_benchmark_job(job_id: str, approaches: list[str], dataset_version: str,
                 for tier, vals in tier_agg.items():
                     t_lat = sum(vals["lat"]) / len(vals["lat"]) if vals["lat"] else 0.0
                     t_tok = sum(vals["tok"]) / len(vals["tok"]) if vals["tok"] else 0.0
-                    all_results.append({"approach": approach_id, "tier": tier, "scorer": "latency_ms_mean",
+                    all_results.append({"approach": short_id, "tier": tier, "scorer": "latency_ms_mean",
                                         "score": t_lat, "latency_ms": t_lat, "token_count": int(t_tok)})
-                    all_results.append({"approach": approach_id, "tier": tier, "scorer": "token_count_mean",
+                    all_results.append({"approach": short_id, "tier": tier, "scorer": "token_count_mean",
                                         "score": t_tok, "latency_ms": t_lat, "token_count": int(t_tok)})
         except Exception as e:
             logger.error("Benchmark failed for %s: %s", approach_id, e)
             all_results.append({
-                "approach": approach_id, "tier": "all", "scorer": "error",
+                "approach": short_id or approach_id, "tier": "all", "scorer": "error",
                 "score": 0.0, "latency_ms": 0.0, "token_count": 0,
             })
 

@@ -22,7 +22,7 @@
 
 dbutils.widgets.text("catalog", "agentbench", "Catalog")
 dbutils.widgets.text("schema", "clinical_trials", "Schema")
-dbutils.widgets.text("approaches", "R01,R02,R03", "Comma-separated approach IDs to deploy")
+dbutils.widgets.text("approaches", "R01,R02,R03,A01,A02,A04", "Comma-separated short_ids (R01, A02, ...)")
 dbutils.widgets.text("sql_warehouse_id", "", "SQL Warehouse ID")
 
 catalog = dbutils.widgets.get("catalog")
@@ -35,38 +35,22 @@ sql_warehouse_id = dbutils.widgets.get("sql_warehouse_id").strip()
 # MAGIC %md
 # MAGIC ## Approach Module Registry
 # MAGIC
-# MAGIC Maps approach short_id to its module path and endpoint name.
-# MAGIC Retrieval approaches live in `agents/retrieval/`, agent approaches in `agents/`.
+# MAGIC **Single source of truth:** `backend.models.approach.deploy_specs()` — same metadata as the FastAPI app.
+# MAGIC Maps approach short_id to module path, endpoint name, and extra pip deps.
 
 # COMMAND ----------
 
-APPROACH_MODULES = {
-    "R01": {
-        "module": "agents.retrieval.r01_prompt_stuffing",
-        "endpoint_name": "agentbench-r01-prompt-stuffing",
-        "pip_extra": ["databricks-langchain", "langchain-core"],
-    },
-    "R02": {
-        "module": "agents.retrieval.r02_simple_rag",
-        "endpoint_name": "agentbench-r02-simple-rag",
-        "pip_extra": ["databricks-langchain", "langchain-core", "databricks-vectorsearch"],
-    },
-    "R03": {
-        "module": "agents.retrieval.r03_genie_tool",
-        "endpoint_name": "agentbench-r03-genie-tool",
-        "pip_extra": [],
-    },
-    "A01": {
-        "module": "agents.react_agent.agent",
-        "endpoint_name": "agentbench-a01-react-agent",
-        "pip_extra": ["databricks-langchain", "langchain-core", "langgraph"],
-    },
-    "A04": {
-        "module": "agents.simple_router.agent",
-        "endpoint_name": "agentbench-a04-simple-router",
-        "pip_extra": ["databricks-langchain", "langchain-core", "databricks-vectorsearch"],
-    },
-}
+import os
+import sys
+
+_nb_dir = os.path.dirname(os.path.abspath(__file__)) if "__file__" in dir() else os.getcwd()
+_bundle_root = os.path.normpath(os.path.join(_nb_dir, "..", ".."))
+if _bundle_root not in sys.path:
+    sys.path.insert(0, _bundle_root)
+
+from backend.models.approach import deploy_specs
+
+APPROACH_MODULES = deploy_specs()
 
 targets = {k: v for k, v in APPROACH_MODULES.items() if k in approach_ids}
 if not targets:

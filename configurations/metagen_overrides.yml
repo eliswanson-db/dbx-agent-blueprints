@@ -1,0 +1,55 @@
+# Legacy partial overrides — only used if configurations/dbxmetagen_variables.yml is absent.
+# Prefer editing dbxmetagen_variables.yml (full copy of dbxmetagen variables.yml) to avoid missing keys.
+
+variables:
+  # --- Output location ---
+  schema_name:
+    description: Schema where dbxmetagen writes its output tables.
+    default: clinical_trials
+  volume_name:
+    description: UC Volume for DDL and export artifacts.
+    default: agentbench_metadata
+
+  # --- DDL / review output (required for validate_runtime_compatibility) ---
+  ddl_output_format:
+    description: "DDL artifact format: sql, tsv, or excel (avoid excel on serverless)."
+    default: tsv
+  review_output_file_type:
+    description: "Review export format: tsv or excel."
+    default: tsv
+
+  control_table:
+    description: "Per-user queue table name; {} is replaced with sanitized user id."
+    default: "metadata_control_{}"
+
+  # --- Generation behavior ---
+  source_file_path:
+    description: "CSV path for extra table names (optional); unused when table list comes from parameter."
+    default: table_names.csv
+  model:
+    description: LLM endpoint for metadata generation.
+    default: databricks-claude-sonnet-4-6
+  mode:
+    description: "Generation mode: comment, pi, or domain."
+    default: comment
+  apply_ddl:
+    description: Do not ALTER source tables directly.
+    default: false
+  incremental:
+    description: Skip tables already processed in a previous run.
+    default: true
+
+  # --- Ontology / domain ---
+  ontology_bundle:
+    description: "Built-in ontology bundle (general, healthcare, financial_services, retail_cpg)."
+    default: healthcare
+
+  # --- Uncomment to customize further ---
+  # sample_size:
+  #   default: 5
+  # columns_per_call:
+  #   default: 20
+  # temperature:
+  #   default: 0.1
+  # include_lineage:
+  #   default: true
