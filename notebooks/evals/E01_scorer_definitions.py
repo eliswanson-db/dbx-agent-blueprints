@@ -39,7 +39,7 @@ schema = dbutils.widgets.get("schema")
 
 # COMMAND ----------
 
-dbutils.widgets.text("judge_endpoint", "databricks-meta-llama-3-3-70b-instruct", "Judge Model Endpoint")
+dbutils.widgets.text("judge_endpoint", "databricks-claude-sonnet-4-6", "Judge Model Endpoint")
 judge_endpoint = dbutils.widgets.get("judge_endpoint").strip()
 judge_model = f"endpoints:/{judge_endpoint}"
 
@@ -167,6 +167,8 @@ def get_scorers(approach_id: str) -> list:
 
 # COMMAND ----------
 
+import uuid
+
 import mlflow
 
 HACK_QUESTION = "What is the Grade 3+ neutropenia rate in Phase III NSCLC trials?"
@@ -180,6 +182,7 @@ HACK_ANSWER = (
 )
 
 hack_data = [{
+    "request_id": str(uuid.uuid4()),
     "inputs": {"question": HACK_QUESTION},
     "expectations": {"expected_response": "Approximately 18% of patients experienced Grade 3+ neutropenia."},
 }]
@@ -208,6 +211,8 @@ with mlflow.start_run(run_name="E01_lenient_judge"):
 print(f"Lenient score: {lenient_results.metrics}")
 
 print("\n--- Strict judge (clinical_precision rubric) ---")
+for row in hack_data:
+    row["request_id"] = str(uuid.uuid4())
 with mlflow.start_run(run_name="E01_strict_judge"):
     strict_results = mlflow.genai.evaluate(
         data=hack_data, predict_fn=_hack_predict, scorers=[clinical_precision, Correctness()],
@@ -227,14 +232,17 @@ print("Takeaway: rubric specificity and contrastive examples are essential for d
 
 SMOKE_DATA = [
     {
+        "request_id": str(uuid.uuid4()),
         "inputs": {"question": "How many Phase III NSCLC trials are recruiting?"},
         "expectations": {"expected_response": "There are 5 Phase III NSCLC trials currently recruiting."},
     },
     {
+        "request_id": str(uuid.uuid4()),
         "inputs": {"question": "What is the most common Grade 3+ adverse event?"},
         "expectations": {"expected_response": "Neutropenia is the most common Grade 3+ adverse event at approximately 18%."},
     },
     {
+        "request_id": str(uuid.uuid4()),
         "inputs": {"question": "Summarize the latest protocol amendment for trial ONCO-301."},
         "expectations": {"expected_response": "The latest amendment modified eligibility criteria to include patients with prior immunotherapy."},
     },

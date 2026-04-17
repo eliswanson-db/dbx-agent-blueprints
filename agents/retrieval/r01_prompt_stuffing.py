@@ -9,9 +9,9 @@ from databricks_langchain import ChatDatabricks
 from databricks.sdk import WorkspaceClient
 from langchain_core.messages import HumanMessage, SystemMessage
 
-CATALOG = os.getenv("CATALOG", "agentbench")
+CATALOG = os.getenv("CATALOG", "eswanson_demo")
 SCHEMA = os.getenv("SCHEMA", "clinical_trials")
-LLM_ENDPOINT = os.getenv("LLM_ENDPOINT", "databricks-meta-llama-3-3-70b-instruct")
+LLM_ENDPOINT = os.getenv("LLM_ENDPOINT", "databricks-claude-sonnet-4-6")
 SQL_WAREHOUSE_ID = os.getenv("SQL_WAREHOUSE_ID", "")
 
 SYSTEM_PROMPT = textwrap.dedent("""\

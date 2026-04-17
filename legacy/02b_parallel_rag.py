@@ -751,11 +751,14 @@ print(f"Agent logged: {logged_agent_info.model_uri}")
 
 # COMMAND ----------
 
+import uuid
+
 import mlflow
 from mlflow.genai.scorers import RelevanceToQuery, Safety
 
 eval_dataset = [
     {
+        "request_id": str(uuid.uuid4()),
         "inputs": {
             "input": [
                 {
@@ -767,6 +770,7 @@ eval_dataset = [
         "expected_response": "There are 100 genes in the table.",
     },
     {
+        "request_id": str(uuid.uuid4()),
         "inputs": {
             "input": [
                 {"role": "user", "content": "What do you know about kinase proteins?"}
@@ -775,6 +779,7 @@ eval_dataset = [
         "expected_response": "Kinases are proteins that catalyze phosphorylation reactions and play critical roles in cell signaling.",
     },
     {
+        "request_id": str(uuid.uuid4()),
         "inputs": {
             "input": [{"role": "user", "content": "Tell me about metabolic pathways."}]
         },

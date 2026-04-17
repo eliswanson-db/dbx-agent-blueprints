@@ -9,6 +9,10 @@ from backend.models.schemas import BenchmarkRequest, BenchmarkJobStatus
 from backend.services.mlflow_client import get_benchmark_results
 from backend.services.approach_registry import get_approach, get_endpoint_name
 from backend.services.databricks_client import get_workspace_client, execute_sql
+from backend.services.serving_trace import (
+    append_serving_trace_salt_to_user_message,
+    strip_driver_trace_nonce_from_question,
+)
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/benchmark", tags=["benchmark"])
 
@@ -29,15 +33,19 @@ def _build_predict_fn(endpoint_name: str):
 
     w = get_workspace_client()
 
-    def predict_fn(question):
+    def predict_fn(question, **_kwargs):
+        # mlflow.genai.evaluate unpacks the full inputs dict into kwargs (question + harness fields).
         if isinstance(question, dict):
             q = str(question.get("question", "") or "")
         else:
             q = str(question)
+        q = strip_driver_trace_nonce_from_question(q)
         t0 = time.perf_counter()
+        wire = append_serving_trace_salt_to_user_message(q)
         resp = w.serving_endpoints.query(
             name=endpoint_name,
-            messages=[ChatMessage(role=ChatMessageRole.USER, content=q)],
+            messages=[ChatMessage(role=ChatMessageRole.USER, content=wire)],
+            client_request_id=str(uuid.uuid4()),
         )
         latency_ms = (time.perf_counter() - t0) * 1000
         answer = resp.choices[0].message.content if resp.choices else ""
@@ -108,7 +116,13 @@ def _run_benchmark_job(job_id: str, approaches: list[str], dataset_version: str,
                        tiers: list[str] | None = None, max_questions: int | None = None):
     """Background task: run mlflow.genai.evaluate per approach (E-01 scorer parity) and write results."""
     import mlflow
-    from backend.scorers.registry import get_scorers, scorer_names_for_approach, judge_model_uri
+    from backend.scorers.registry import (
+        ensure_mlflow_genai_harness_patches,
+        get_scorers,
+        judge_model_uri,
+        refresh_mlflow_request_ids,
+        scorer_names_for_approach,
+    )
     from mlflow.environment_variables import MLFLOW_GENAI_EVAL_SKIP_TRACE_VALIDATION
 
     os.environ["MLFLOW_GENAI_EVAL_SKIP_TRACE_VALIDATION"] = "true"
@@ -131,7 +145,10 @@ def _run_benchmark_job(job_id: str, approaches: list[str], dataset_version: str,
         q = row.get("question")
         if not q:
             continue
-        item = {"inputs": {"question": q}}
+        item = {
+            "request_id": str(uuid.uuid4()),
+            "inputs": {"question": q},
+        }
         facts = row.get("expected_facts") or []
         gold = "; ".join(facts) if isinstance(facts, list) else str(facts)
         if gold:
@@ -167,6 +184,9 @@ def _run_benchmark_job(job_id: str, approaches: list[str], dataset_version: str,
                 mlflow.log_param("dataset_version", dataset_version)
                 mlflow.log_param("judge_model", judge_model_uri())
                 mlflow.log_param("scorer_manifest", ",".join(manifest))
+                ensure_mlflow_genai_harness_patches()
+                rid = run.info.run_id if hasattr(run, "info") else str(run)
+                refresh_mlflow_request_ids(eval_data, run_id=rid)
                 results = mlflow.genai.evaluate(
                     data=eval_data,
                     predict_fn=predict_fn,

@@ -43,12 +43,12 @@ import json
 
 UC_FUNCTIONS = [
     f"{catalog}.{schema}.get_ae_summary",
-    f"{catalog}.{schema}.get_enrollment_stats",
-    f"{catalog}.{schema}.get_lab_summary",
-    f"{catalog}.{schema}.get_site_summary",
-    f"{catalog}.{schema}.get_trial_overview",
-    f"{catalog}.{schema}.get_amendment_history",
-    f"{catalog}.{schema}.search_trials",
+    f"{catalog}.{schema}.get_enrollment_funnel",
+    f"{catalog}.{schema}.get_lab_trends",
+    f"{catalog}.{schema}.get_site_performance",
+    f"{catalog}.{schema}.get_patient_cohort",
+    f"{catalog}.{schema}.search_protocol_amendments",
+    f"{catalog}.{schema}.get_survival_stats",
     f"{catalog}.{schema}.compare_arms",
 ]
 
@@ -187,9 +187,9 @@ schema = dbutils.widgets.get("schema")
 PROTOCOL_VS_INDEX = f"{catalog}.{schema}.vs_protocols_dense"
 VS_COLUMNS = ["amendment_id", "trial_id", "rationale_text"]
 UC_FUNCTIONS = [f"{catalog}.{schema}.{fn}" for fn in [
-    "get_ae_summary", "get_enrollment_stats", "get_lab_summary",
-    "get_site_summary", "get_trial_overview", "get_amendment_history",
-    "search_trials", "compare_arms",
+    "get_ae_summary", "get_enrollment_funnel", "get_lab_trends",
+    "get_site_performance", "get_patient_cohort", "search_protocol_amendments",
+    "get_survival_stats", "compare_arms",
 ]]
 llm = get_llm()
 
@@ -232,6 +232,7 @@ def _approach(question: str) -> BenchmarkPrediction:
 predict_fn = make_predict_fn(_approach, "R06")
 eval_rows = load_eval_dataset(catalog, schema)
 eval_data = [{"inputs": {"question": r["question"]}} for r in eval_rows if r.get("question")]
+ensure_mlflow_request_ids(eval_data)
 
 mlflow.set_experiment("/Shared/agentbench/R06_uc_functions_rag")
 with mlflow.start_run(run_name="R06_uc_functions_rag"):

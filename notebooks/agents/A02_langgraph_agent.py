@@ -272,6 +272,7 @@ def _approach(question):
 predict_fn = make_predict_fn(_approach, "A02")
 eval_rows = load_eval_dataset(catalog, schema)
 eval_data = [{"inputs": {"question": r["question"]}} for r in eval_rows if r.get("question")]
+ensure_mlflow_request_ids(eval_data)
 
 mlflow.set_experiment("/Shared/agentbench/A02_langgraph_agent")
 with mlflow.start_run(run_name="A02_langgraph_agent"):

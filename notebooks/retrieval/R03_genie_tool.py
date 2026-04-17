@@ -178,6 +178,7 @@ def _eval_row(r: dict) -> dict:
 
 
 eval_data = [_eval_row(r) for r in rows]
+ensure_mlflow_request_ids(eval_data)
 
 mlflow.set_tracking_uri("databricks")
 mlflow.set_experiment("/Shared/agentbench")

@@ -7,14 +7,14 @@
 
 # COMMAND ----------
 
-import json, time, textwrap
+import json, time, textwrap, uuid
 from databricks_langchain import ChatDatabricks
 from databricks.vector_search.client import VectorSearchClient
 from databricks.sdk import WorkspaceClient
 
 # COMMAND ----------
 
-LLM_ENDPOINT = "databricks-meta-llama-3-3-70b-instruct"
+LLM_ENDPOINT = "databricks-claude-sonnet-4-6"
 VS_ENDPOINT = "agentbench_vs_endpoint"
 
 
@@ -96,6 +96,30 @@ def load_eval_dataset(catalog: str, schema: str = "evals") -> list[dict]:
     """Load the eval dataset from the evals schema in Unity Catalog."""
     df = spark.table(f"`{catalog}`.`evals`.eval_dataset_v1")
     return [row.asDict() for row in df.collect()]
+
+
+def ensure_mlflow_request_ids(rows: list[dict]) -> list[dict]:
+    """Assign a unique ``request_id`` to each row when missing (in-place).
+
+    MLflow ``EvalItem.from_dataset_row`` hashes ``inputs`` when ``request_id`` is absent, so
+    duplicate questions produce duplicate trace IDs. Returns the same list for chaining.
+    """
+    for row in rows:
+        row.setdefault("request_id", str(uuid.uuid4()))
+    return rows
+
+
+def refresh_mlflow_request_ids(rows: list[dict], *, run_id: str | None = None) -> list[dict]:
+    """Assign a fresh ``request_id`` to every row (in-place).
+
+    Use when the same ``eval_data`` list is passed to multiple ``mlflow.genai.evaluate`` calls
+    (multi-approach benchmarks); see ``backend.scorers.registry.refresh_mlflow_request_ids``.
+    """
+    prefix = f"{run_id}-" if run_id else ""
+    for row in rows:
+        row["request_id"] = f"{prefix}{uuid.uuid4()}"
+    return rows
+
 
 # COMMAND ----------
 

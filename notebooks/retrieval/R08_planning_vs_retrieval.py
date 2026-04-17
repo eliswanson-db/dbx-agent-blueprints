@@ -230,6 +230,7 @@ def _plan_first(question):
 predict_fn = make_predict_fn(_plan_first, "R08")
 eval_rows = load_eval_dataset(catalog, schema)
 eval_data = [{"inputs": {"question": r["question"]}} for r in eval_rows if r.get("question")]
+ensure_mlflow_request_ids(eval_data)
 
 mlflow.set_experiment("/Shared/agentbench/R08_planning_vs_retrieval")
 with mlflow.start_run(run_name="R08_plan_first"):

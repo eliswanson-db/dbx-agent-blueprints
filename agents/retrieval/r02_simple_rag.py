@@ -9,9 +9,9 @@ from databricks_langchain import ChatDatabricks
 from databricks.vector_search.client import VectorSearchClient
 from langchain_core.messages import HumanMessage, SystemMessage
 
-CATALOG = os.getenv("CATALOG", "agentbench")
+CATALOG = os.getenv("CATALOG", "eswanson_demo")
 SCHEMA = os.getenv("SCHEMA", "clinical_trials")
-LLM_ENDPOINT = os.getenv("LLM_ENDPOINT", "databricks-meta-llama-3-3-70b-instruct")
+LLM_ENDPOINT = os.getenv("LLM_ENDPOINT", "databricks-claude-sonnet-4-6")
 VS_INDEX = f"{CATALOG}.{SCHEMA}.vs_protocols_dense"
 TOP_K = 5
 

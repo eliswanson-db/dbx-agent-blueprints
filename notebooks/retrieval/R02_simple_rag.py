@@ -245,6 +245,8 @@ for row in raw_rows:
         rec["expectations"] = {"expected_facts": list(facts)}
     eval_data.append(rec)
 
+ensure_mlflow_request_ids(eval_data)
+
 if not eval_data:
     raise ValueError("eval_dataset_v1 returned no rows with a `question` field.")
 

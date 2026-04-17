@@ -10,11 +10,11 @@
 # MAGIC
 # MAGIC **Operational metrics (Delta `benchmark_results`):** Each row includes **`latency_ms`** (ms per aggregate row) and **`token_count`** (tokens, from serving `usage` when present). Synthetic scorer rows `latency_ms_mean` and `token_count_mean` support Pareto plots in E-03. **`estimated_cost_usd`** is optional: set widget rates below; when non-zero, per-call cost is derived from input/output token split when available, else blended **`usd_per_1k_tokens` × total tokens** (approximate; compare runs using the same rates).
 # MAGIC
-# MAGIC **MLflow:** After **`%pip install mlflow`**, call **`mlflow.set_tracking_uri("databricks")`** before **`set_experiment`** so metrics/traces go to the workspace (the pip wheel defaults to local **`./mlruns`**, which looks empty in the UI). This notebook also calls **`mlflow.tracing.enable()`** and **`enable_system_metrics_logging()`** so **Traces** and **system metrics** are collected. Runs use **`/Shared/{catalog}/agentbench/E02_full_benchmark`**. The parent run logs **`parent_mean_score`**, **`parent_result_rows`**, and **`parent_error_rows`**. Nested runs add **`eval_*` metrics** and **`genai_evaluate_aggregates.json`**.
+# MAGIC **MLflow:** After **`%pip install mlflow`**, call **`mlflow.set_tracking_uri("databricks")`** before **`set_experiment`** so metrics go to the workspace. **`enable_system_metrics_logging()`** is enabled for the run; **`mlflow.tracing.enable()`** runs **after** the benchmark loop so **`genai.evaluate`** uses a real tracer (enabling tracing *before* batch eval can duplicate **`tr-*`** on Databricks and break the harness). Runs use **`/Shared/{catalog}/agentbench/E02_full_benchmark`**. The parent run logs **`parent_mean_score`**, **`parent_result_rows`**, and **`parent_error_rows`**. Nested runs add **`eval_*` metrics** and **`genai_evaluate_aggregates.json`**.
 
 # COMMAND ----------
 
-# MAGIC %pip install -U -qqqq mlflow databricks-sdk
+# MAGIC %pip install -U -qqqq mlflow databricks-sdk databricks-agents databricks-openai
 # MAGIC dbutils.library.restartPython()
 
 # COMMAND ----------
@@ -79,7 +79,14 @@ import sys, os
 _e02_root = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)) if "__file__" in dir() else os.getcwd(), "..", ".."))
 if _e02_root not in sys.path:
     sys.path.insert(0, _e02_root)
-from backend.scorers.registry import get_scorers, scorer_names_for_approach, judge_model_uri
+from backend.scorers.registry import (
+    ensure_mlflow_genai_harness_patches,
+    get_scorers,
+    judge_model_uri,
+    refresh_mlflow_request_ids,
+    scorer_names_for_approach,
+)
+from backend.services.serving_trace import append_serving_trace_salt_to_user_message
 
 # COMMAND ----------
 
@@ -101,13 +108,16 @@ from backend.scorers.registry import get_scorers, scorer_names_for_approach, jud
 
 import json
 import time
+import uuid
 import hashlib
 import traceback
 import mlflow
 from collections import defaultdict
 from databricks.sdk import WorkspaceClient
+from databricks_openai import DatabricksOpenAI
 
 w = WorkspaceClient()
+_oai = DatabricksOpenAI()
 
 _call_metrics: list[dict] = []
 
@@ -115,10 +125,10 @@ _call_metrics: list[dict] = []
 def _run_id_from_handle(run_handle) -> str:
     """Read run UUID from the object returned by ``mlflow.start_run()`` (an ``ActiveRun``).
 
-    Do **not** use ``mlflow.active_run()`` for this: on Databricks it can be ``None`` briefly or
-    in async contexts even while a ``with mlflow.start_run()`` block is active, which yields
-    ``'NoneType' object has no attribute 'info'`` when chaining ``.info.run_id``.
+    On some DBR builds the handle can be a bare run_id ``str``; accept that.
     """
+    if isinstance(run_handle, str):
+        return run_handle
     info = getattr(run_handle, "info", None)
     if info is None:
         raise RuntimeError(
@@ -146,27 +156,36 @@ def _estimate_cost_usd(usage, total_tokens: int, r_in: float, r_out: float, r_bl
 
 
 def _build_predict_fn(endpoint_name: str, approach_id: str):
-    """Build a predict_fn that queries a serving endpoint, returns BenchmarkPrediction,
-    and appends per-call latency/tokens/cost to _call_metrics for downstream persistence."""
+    """Build a predict_fn that queries a ChatAgent serving endpoint via the
+    OpenAI-compatible chat completions API and returns BenchmarkPrediction."""
     def _approach(question: str) -> BenchmarkPrediction:
         t0 = time.perf_counter()
-        resp = w.serving_endpoints.query(
-            name=endpoint_name,
-            messages=[{"role": "user", "content": question}],
+        wire = append_serving_trace_salt_to_user_message(question)
+        resp = _oai.chat.completions.create(
+            model=endpoint_name,
+            messages=[{"role": "user", "content": wire}],
         )
         latency = (time.perf_counter() - t0) * 1000
+        # ChatAgent endpoints return `messages` (not `choices`).
+        # Parse from raw JSON to handle the non-standard response shape.
+        resp_raw = json.loads(resp.model_dump_json())
         answer = ""
-        if hasattr(resp, "choices") and resp.choices:
-            answer = resp.choices[0].message.content
-        tokens = getattr(resp, "usage", None)
-        token_count = int((tokens.total_tokens if tokens else 0) or 0) if tokens else 0
-        est_cost = _estimate_cost_usd(tokens, token_count, usd_per_1k_input, usd_per_1k_output, usd_per_1k_tokens)
+        if resp_raw.get("choices"):
+            answer = resp_raw["choices"][0]["message"]["content"] or ""
+        elif resp_raw.get("messages"):
+            answer = resp_raw["messages"][-1].get("content", "") or ""
+        if not _call_metrics:
+            print(f"[agentbench] answer ({len(answer)} chars): {answer[:200]}")
+        usage = resp.usage
+        token_count = usage.total_tokens if usage else 0
+        est_cost = _estimate_cost_usd(usage, token_count, usd_per_1k_input, usd_per_1k_output, usd_per_1k_tokens)
         _call_metrics.append({
             "question": question,
             "latency_ms": latency,
             "token_count": token_count,
             "estimated_cost_usd": est_cost,
         })
+        print(f"[agentbench] endpoint returned answer ({len(answer)} chars): {answer[:100]}...")
         return BenchmarkPrediction(
             answer=answer, latency_ms=latency, token_count=token_count,
         )
@@ -208,7 +227,14 @@ def _log_genai_eval_aggregates_for_ui(results) -> None:
 
 
 def run_approach_benchmark(approach_fn, approach_name, dataset, scorers=None, parent_run_id=None):
-    """Run mlflow.genai.evaluate for a single approach and return results + run_id."""
+    """Run mlflow.genai.evaluate for a single approach and return results + run_id.
+
+    One **nested** run per approach so ``approach_name`` and other params are not overwritten on
+    the parent run (MLflow forbids re-logging the same param key on one run_id).
+
+    Call **inside** the parent ``with mlflow.start_run()`` block; pass ``parent_run_id`` from
+    ``_run_id_from_handle`` on the parent handle.
+    """
     from mlflow.environment_variables import MLFLOW_GENAI_EVAL_SKIP_TRACE_VALIDATION
 
     MLFLOW_GENAI_EVAL_SKIP_TRACE_VALIDATION.set(True)
@@ -219,17 +245,26 @@ def run_approach_benchmark(approach_fn, approach_name, dataset, scorers=None, pa
     _nested = mlflow.start_run(**_kwargs)
     run_id = _run_id_from_handle(_nested)
     with _nested:
+        mlflow.set_tag("benchmark_approach", approach_name)
         mlflow.log_param("approach_name", approach_name)
         mlflow.log_param("catalog", catalog)
         mlflow.log_param("schema", schema)
         mlflow.log_param("num_examples", len(dataset))
         mlflow.log_param("judge_model", judge_model_uri())
         mlflow.log_param("scorer_manifest", ",".join(scorer_names_for_approach(approach_name)))
+
+        ensure_mlflow_genai_harness_patches()
+        refresh_mlflow_request_ids(dataset, run_id=run_id)
         results = mlflow.genai.evaluate(
             data=dataset, predict_fn=approach_fn, scorers=scorers or [],
         )
         _log_genai_eval_aggregates_for_ui(results)
-        return results, run_id
+        rid = getattr(results, "run_id", None) or run_id
+        if not rid:
+            raise RuntimeError(
+                "mlflow.genai.evaluate returned no run_id; check MLflow / Databricks tracking."
+            )
+        return results, rid
 
 
 def flatten_results(results, approach_name, run_id, eval_rows, call_metrics):
@@ -421,8 +456,14 @@ for r in eval_rows:
         continue
     facts = r.get("expected_facts") or []
     gold = "; ".join(facts) if isinstance(facts, list) else str(facts)
+    # Per-row UUID: MLflow EvalItem uses request_id for trace context; hashing inputs alone
+    # collides when the same question appears twice, causing duplicate tr- IDs on Databricks.
     eval_data.append(
-        {"inputs": {"question": r["question"]}, "expectations": {"expected_response": gold}}
+        {
+            "request_id": str(uuid.uuid4()),
+            "inputs": {"question": r["question"]},
+            "expectations": {"expected_response": gold},
+        }
     )
 
 if max_questions > 0 and len(eval_data) > max_questions:
@@ -449,9 +490,11 @@ import os
 mlflow.set_tracking_uri("databricks")
 # Force true: setdefault does not override cluster env "false"; must match widget cell above.
 os.environ["MLFLOW_GENAI_EVAL_SKIP_TRACE_VALIDATION"] = "true"
-# Workspace Traces + system metrics: the genai.evaluate *validation* probe is what conflicted with
-# serving predict_fn (generator/throw bug); that probe is skipped via MLFLOW_GENAI_EVAL_SKIP_TRACE_VALIDATION.
-mlflow.tracing.enable()
+# Trace forensics (optional): ``AGENTBENCH_TRACE_DEBUG=1`` logs to logger ``agentbench.mlflow.trace``;
+# add ``AGENTBENCH_TRACE_PRINT=1`` to mirror lines in cell output. See ``backend/scorers/registry.py``.
+# Do not call ``mlflow.tracing.enable()`` before ``genai.evaluate``: it traces every judge/scorer
+# call and can duplicate tr-* on Databricks; the harness also needs a real tracer (not NoOp).
+# Enable tracing after the benchmark cell if you want workspace traces for later work.
 mlflow.system_metrics.enable_system_metrics_logging()
 
 # MLflow does not create workspace folders; /Shared/{catalog}/agentbench must exist first.
@@ -504,6 +547,7 @@ with _parent:
             print(f"  {approach.short_id}: {len(flat)} metric rows logged")
         except Exception as e:
             print(f"  {approach.short_id}: FAILED — {e}")
+            traceback.print_exc()
             benchmark_failures.append(
                 {
                     "approach": approach.short_id,
@@ -533,6 +577,9 @@ with _parent:
         if non_err:
             scores = [float(r["score"]) for r in non_err]
             mlflow.log_metric("parent_mean_score", sum(scores) / len(scores))
+
+# Optional: enable workspace tracing after batch eval (see comment above).
+mlflow.tracing.enable()
 
 # COMMAND ----------
 

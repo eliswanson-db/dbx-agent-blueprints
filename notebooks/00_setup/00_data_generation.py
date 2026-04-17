@@ -26,7 +26,7 @@ from dbldatagen import DataGenerator
 
 dbutils.widgets.text("catalog", "eswanson_demo", "Catalog")
 dbutils.widgets.text("schema", "clinical_trials", "Schema")
-dbutils.widgets.text("llm_endpoint", "databricks-meta-llama-3-3-70b-instruct", "LLM Endpoint")
+dbutils.widgets.text("llm_endpoint", "databricks-claude-sonnet-4-6", "LLM Endpoint")
 dbutils.widgets.dropdown("force_regenerate", "false", ["true", "false"], "Force Regenerate Rationale")
 
 catalog = dbutils.widgets.get("catalog").strip()
@@ -618,7 +618,7 @@ df_labs.write.mode("overwrite").format("delta").option("overwriteSchema", "true"
 # MAGIC per amendment. Each prompt is grounded in the trial's phase, indication, and sponsor so the RAG corpus
 # MAGIC contains enough depth and variation to meaningfully differentiate retrieval strategies.
 # MAGIC
-# MAGIC **Prerequisite:** A foundation-model serving endpoint (default `databricks-meta-llama-3-3-70b-instruct`).
+# MAGIC **Prerequisite:** A foundation-model serving endpoint (default `databricks-claude-sonnet-4-6`).
 # MAGIC Set widget `llm_endpoint` to override. First run generates text and writes to Delta; subsequent runs
 # MAGIC skip LLM calls unless `force_regenerate = true`.
 

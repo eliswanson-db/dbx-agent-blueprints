@@ -63,26 +63,40 @@ def _coerce_question(question) -> str:
     return str(question)
 
 
+def _emit_retriever_span(retrieved_context):
+    """Create a RETRIEVER span so RetrievalGroundedness / RetrievalRelevance scorers work.
+
+    Must be called inside a prediction context (i.e. during genai.evaluate's predict_fn call).
+    Safe when MLFLOW_GENAI_EVAL_SKIP_TRACE_VALIDATION=true.
+    """
+    try:
+        import mlflow
+        from mlflow.entities.span import SpanType
+        chunks = [
+            c if isinstance(c, dict) and "page_content" in c else {"page_content": str(c), "metadata": {}}
+            for c in retrieved_context if c is not None
+        ]
+        if chunks:
+            with mlflow.start_span(name="retrieval", span_type=SpanType.RETRIEVER) as rspan:
+                rspan.set_outputs(chunks)
+    except Exception:
+        pass
+
+
 def make_predict_fn(approach_fn, approach_id: str):
-    """Wrap an approach function to return BenchmarkPrediction with timing.
+    """Wrap an approach function for ``mlflow.genai.evaluate()``.
 
-    The wrapped function must use the parameter name ``question`` so each eval
-    row's ``{"inputs": {"question": ...}}`` matches MLflow 3 ``genai.evaluate``
-    (kwargs are built from ``inputs`` keys). Returns a dict suitable for
-    ``mlflow.genai.evaluate()``. Notebooks may still call ``predict_fn("...")``
-    with a plain string.
-
-    Do not add ``@mlflow.trace`` or ``mlflow.start_span`` here: both use
-    generator-based machinery that can raise
-    ``RuntimeError: generator didn't stop after throw()`` inside
-    ``genai.evaluate`` (especially its pre-run trace validation).
+    Returns a **plain answer string** (not a dict) so built-in scorers
+    (Correctness, Safety, RelevanceToQuery, etc.) receive parseable outputs.
+    When the approach includes ``retrieved_context``, a synthetic RETRIEVER span
+    is emitted so retrieval scorers can find the chunks.
 
     Args:
         approach_fn: Callable(question: str) -> BenchmarkPrediction
         approach_id: e.g. "R02", "A01" (used for ``wrapped.__name__`` only)
     """
 
-    def wrapped(question) -> dict:
+    def wrapped(question, **_kwargs) -> str:
         q = _coerce_question(question)
         t0 = time.perf_counter()
         result = approach_fn(q)
@@ -92,7 +106,12 @@ def make_predict_fn(approach_fn, approach_id: str):
             result = BenchmarkPrediction(answer=str(result))
 
         result.latency_ms = elapsed_ms
-        return result.to_eval_row()
+
+        if result.retrieved_context:
+            _emit_retriever_span(result.retrieved_context)
+
+        print(f"[agentbench] predict_fn returning str ({len(result.answer)} chars)")
+        return result.answer
 
     wrapped.__name__ = f"predict_{approach_id}"
     wrapped.__qualname__ = f"predict_{approach_id}"

@@ -29,7 +29,7 @@ import os
 
 dbutils.widgets.text("catalog", "agentbench", "Catalog")
 dbutils.widgets.text("schema", "clinical_trials", "Schema")
-dbutils.widgets.text("llm_endpoint", "databricks-meta-llama-3-3-70b-instruct", "LLM Endpoint")
+dbutils.widgets.text("llm_endpoint", "databricks-claude-sonnet-4-6", "LLM Endpoint")
 dbutils.widgets.dropdown(
     "l4_question_count",
     os.getenv("EVAL_L4_QUESTION_COUNT", "40"),

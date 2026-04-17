@@ -165,6 +165,8 @@ for row in raw_eval:
         {"inputs": {"question": q}, "expectations": {"expected_response": gold}}
     )
 
+ensure_mlflow_request_ids(eval_data)
+
 assert eval_data, "eval_dataset_v1 returned no rows with question and expected_facts"
 
 with mlflow.start_run(run_name="R01_prompt_stuffing"):

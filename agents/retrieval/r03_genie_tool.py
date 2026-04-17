@@ -6,7 +6,7 @@ import os
 import time
 from databricks.sdk import WorkspaceClient
 
-CATALOG = os.getenv("CATALOG", "agentbench")
+CATALOG = os.getenv("CATALOG", "eswanson_demo")
 SCHEMA = os.getenv("SCHEMA", "clinical_trials")
 GENIE_SPACE_ID = os.getenv("GENIE_SPACE_ID", "")
 GENIE_TIMEOUT_S = int(os.getenv("GENIE_TIMEOUT_S", "120"))
@@ -33,20 +33,49 @@ def _query_genie(space_id: str, question: str, timeout_s: int = GENIE_TIMEOUT_S)
     msg = None
     while time.time() < deadline:
         msg = w.genie.get_message(space_id=space_id, conversation_id=conversation_id, message_id=message_id)
-        if msg.status in ("COMPLETED", "FAILED"):
+        status_str = str(msg.status).upper()
+        if "COMPLETED" in status_str or "FAILED" in status_str:
             break
         time.sleep(2)
 
-    if not msg or msg.status == "FAILED":
-        return {"answer": f"Genie failed: {getattr(msg, 'error', 'unknown')}", "sql": None}
+    status_str = str(msg.status).upper() if msg else "NO_RESPONSE"
+    if not msg or "FAILED" in status_str:
+        error_detail = getattr(msg, 'error', None) or getattr(msg, 'error_message', None) or "unknown"
+        return {"answer": f"Genie failed ({status_str}): {error_detail}", "sql": None}
 
     answer_text = ""
     sql_text = None
-    for attachment in (msg.attachments or []):
+    attachments = msg.attachments or []
+
+    for attachment in attachments:
         if hasattr(attachment, "text") and attachment.text:
             answer_text += attachment.text.content or ""
         if hasattr(attachment, "query") and attachment.query:
-            sql_text = attachment.query.query
+            q = attachment.query
+            sql_text = q.query
+            if not answer_text and q.query:
+                try:
+                    result = w.genie.get_message_query_result(
+                        space_id=space_id, conversation_id=conversation_id,
+                        message_id=message_id, attachment_id=attachment.id,
+                    )
+                    cols = [c.name for c in (result.statement_response.manifest.schema.columns or [])]
+                    rows = result.statement_response.result.data_array or []
+                    if rows:
+                        header = " | ".join(cols)
+                        body = "\n".join(" | ".join(str(v) for v in r) for r in rows[:50])
+                        answer_text = f"SQL: {sql_text}\n\n{header}\n{body}"
+                except Exception as e:
+                    answer_text = f"Genie generated SQL: {sql_text} (result fetch error: {e})"
+
+    if not answer_text:
+        diag_parts = [f"status={msg.status}", f"num_attachments={len(attachments)}"]
+        for i, a in enumerate(attachments):
+            diag_parts.append(f"att[{i}]: type={type(a).__name__}, attrs={[k for k in dir(a) if not k.startswith('_')]}")
+        answer_text = f"Genie returned no text. Diagnostics: {'; '.join(diag_parts)}"
+        if sql_text:
+            answer_text = f"Genie SQL: {sql_text}\n\n(No result rows extracted. {answer_text})"
+
     return {"answer": answer_text, "sql": sql_text}
 
 

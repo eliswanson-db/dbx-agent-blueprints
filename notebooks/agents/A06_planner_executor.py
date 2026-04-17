@@ -261,6 +261,7 @@ def _approach(question):
 predict_fn = make_predict_fn(_approach, "A06")
 eval_rows = load_eval_dataset(catalog, schema)
 eval_data = [{"inputs": {"question": r["question"]}} for r in eval_rows if r.get("question")]
+ensure_mlflow_request_ids(eval_data)
 
 mlflow.set_experiment("/Shared/agentbench/A06_planner_executor")
 with mlflow.start_run(run_name="A06_planner_executor"):

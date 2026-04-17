@@ -48,9 +48,9 @@ VS_COLUMNS = ["amendment_id", "trial_id", "rationale_text"]
 llm = get_llm()
 
 UC_FUNCTIONS = [
-    f"{catalog}.{schema}.get_trial_overview",
+    f"{catalog}.{schema}.get_patient_cohort",
     f"{catalog}.{schema}.get_ae_summary",
-    f"{catalog}.{schema}.get_enrollment_stats",
+    f"{catalog}.{schema}.get_enrollment_funnel",
 ]
 
 # COMMAND ----------
@@ -188,7 +188,7 @@ genie_space_id = dbutils.widgets.get("genie_space_id").strip()
 PROTOCOL_VS_INDEX = f"{catalog}.{schema}.vs_protocols_dense"
 VS_COLUMNS = ["amendment_id", "trial_id", "rationale_text"]
 llm = get_llm()
-UC_FUNCTIONS = [f"{catalog}.{schema}.{fn}" for fn in ["get_trial_overview", "get_ae_summary", "get_enrollment_stats"]]
+UC_FUNCTIONS = [f"{catalog}.{schema}.{fn}" for fn in ["get_patient_cohort", "get_ae_summary", "get_enrollment_funnel"]]
 
 
 def _build_enrichment(question):
@@ -219,6 +219,7 @@ def _approach(question):
 predict_fn = make_predict_fn(_approach, "R09")
 eval_rows = load_eval_dataset(catalog, schema)
 eval_data = [{"inputs": {"question": r["question"]}} for r in eval_rows if r.get("question")]
+ensure_mlflow_request_ids(eval_data)
 
 mlflow.set_experiment("/Shared/agentbench/R09_enriched_genie")
 with mlflow.start_run(run_name="R09_enriched_genie"):

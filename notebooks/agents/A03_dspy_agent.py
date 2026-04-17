@@ -41,7 +41,7 @@ schema = dbutils.widgets.get("schema")
 import dspy
 import mlflow
 
-LLM_ENDPOINT = "databricks-meta-llama-3-3-70b-instruct"
+LLM_ENDPOINT = "databricks-claude-sonnet-4-6"
 PROTOCOL_VS_INDEX = f"{catalog}.{schema}.vs_protocols_dense"
 
 lm = dspy.LM(f"databricks/{LLM_ENDPOINT}", temperature=0.1, max_tokens=1024)
@@ -211,6 +211,7 @@ def _approach(question):
 predict_fn = make_predict_fn(_approach, "A03")
 eval_rows = load_eval_dataset(catalog, schema)
 eval_data = [{"inputs": {"question": r["question"]}} for r in eval_rows if r.get("question")]
+ensure_mlflow_request_ids(eval_data)
 
 mlflow.set_experiment("/Shared/agentbench/A03_dspy_agent")
 with mlflow.start_run(run_name="A03_dspy_base"):

@@ -234,6 +234,7 @@ predict_fn = make_predict_fn(_parallel, "R05")
 
 eval_rows = load_eval_dataset(catalog, schema)
 eval_data = [{"inputs": {"question": r["question"]}} for r in eval_rows if r.get("question")]
+ensure_mlflow_request_ids(eval_data)
 
 mlflow.set_experiment("/Shared/agentbench/R05_parallel_vs_sequential")
 with mlflow.start_run(run_name="R05_parallel"):

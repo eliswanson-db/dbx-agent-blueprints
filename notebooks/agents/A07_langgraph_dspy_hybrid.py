@@ -43,7 +43,7 @@ import mlflow
 from typing import Optional, TypedDict
 from langgraph.graph import END, StateGraph
 
-LLM_ENDPOINT = "databricks-meta-llama-3-3-70b-instruct"
+LLM_ENDPOINT = "databricks-claude-sonnet-4-6"
 PROTOCOL_VS_INDEX = f"{catalog}.{schema}.vs_protocols_dense"
 
 lm = dspy.LM(f"databricks/{LLM_ENDPOINT}", temperature=0.1, max_tokens=1024)
@@ -212,7 +212,7 @@ from langgraph.graph import END, StateGraph
 catalog = dbutils.widgets.get("catalog")
 schema = dbutils.widgets.get("schema")
 PROTOCOL_VS_INDEX = f"{catalog}.{schema}.vs_protocols_dense"
-LLM_ENDPOINT = "databricks-meta-llama-3-3-70b-instruct"
+LLM_ENDPOINT = "databricks-claude-sonnet-4-6"
 
 lm = dspy.LM(f"databricks/{LLM_ENDPOINT}", temperature=0.1, max_tokens=1024)
 dspy.configure(lm=lm)
@@ -281,6 +281,7 @@ def _approach(question):
 predict_fn = make_predict_fn(_approach, "A07")
 eval_rows = load_eval_dataset(catalog, schema)
 eval_data = [{"inputs": {"question": r["question"]}} for r in eval_rows if r.get("question")]
+ensure_mlflow_request_ids(eval_data)
 
 mlflow.set_experiment("/Shared/agentbench/A07_langgraph_dspy_hybrid")
 with mlflow.start_run(run_name="A07_langgraph_dspy_hybrid"):

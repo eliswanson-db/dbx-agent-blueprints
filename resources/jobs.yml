@@ -169,6 +169,7 @@ resources:
               schema: ${var.schema}
               approaches: ${var.deploy_approaches}
               sql_warehouse_id: ${var.sql_warehouse_id}
+              genie_space_id: ${var.genie_space_id}
           environment_key: default
 
     agentbench_benchmark:

@@ -326,11 +326,14 @@ print(f"Agent logged: {logged_agent_info.model_uri}")
 
 # COMMAND ----------
 
+import uuid
+
 import mlflow
 from mlflow.genai.scorers import RelevanceToQuery, Safety
 
 eval_dataset = [
     {
+        "request_id": str(uuid.uuid4()),
         "inputs": {
             "input": [
                 {
@@ -342,6 +345,7 @@ eval_dataset = [
         "expected_response": "Genes associated with cancer include tumor suppressors and oncogenes.",
     },
     {
+        "request_id": str(uuid.uuid4()),
         "inputs": {
             "input": [
                 {
@@ -353,6 +357,7 @@ eval_dataset = [
         "expected_response": "DNA repair genes help maintain genomic stability and prevent mutations.",
     },
     {
+        "request_id": str(uuid.uuid4()),
         "inputs": {
             "input": [
                 {"role": "user", "content": "What are the functions of kinase genes?"}

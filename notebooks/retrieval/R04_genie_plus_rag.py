@@ -208,6 +208,7 @@ predict_fn = make_predict_fn(_approach, "R04")
 
 eval_rows = load_eval_dataset(catalog, schema)
 eval_data = [{"inputs": {"question": r["question"]}} for r in eval_rows if r.get("question")]
+ensure_mlflow_request_ids(eval_data)
 
 mlflow.set_experiment("/Shared/agentbench/R04_genie_rag_fusion")
 with mlflow.start_run(run_name="R04_genie_rag_fusion"):

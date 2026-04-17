@@ -1,6 +1,13 @@
-"""Shared test fixtures for AgentBench."""
+"""Shared test fixtures for AgentBench.
+
+The default ``mlflow`` stub exists because importing real ``mlflow`` pulls ``mlflow.genai`` and is
+slow; it also means unit tests do **not** validate Databricks import-order / ``active_run()`` quirks.
+For a real check, run ``python scripts/verify_mlflow_genai_patch.py`` on a cluster (see script).
+"""
+import os
 import sys
 import types
+from contextlib import contextmanager
 from unittest.mock import MagicMock
 
 import pytest
@@ -8,6 +15,8 @@ import pytest
 
 def _install_mlflow_stub():
     """Minimal mlflow + genai.scorers + genai.judges + metrics so backend.scorers.registry imports."""
+    if os.environ.get("AGENTBENCH_USE_MLFLOW_STUB", "1") == "0":
+        return
     if "mlflow" in sys.modules and getattr(sys.modules["mlflow"], "_agentbench_stub", False):
         return
     m = types.ModuleType("mlflow")
@@ -17,9 +26,33 @@ def _install_mlflow_stub():
     m.search_traces = MagicMock()
     m.MlflowClient = MagicMock()
     m.set_experiment = MagicMock()
-    m.start_run = MagicMock()
     m.log_param = MagicMock()
+
+    class _StubRun:
+        info = types.SimpleNamespace(run_id="stub-run-id")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return None
+
+    m.start_run = MagicMock(return_value=_StubRun())
+    m.active_run = MagicMock(return_value=None)
     sys.modules["mlflow"] = m
+
+    models_pkg = types.ModuleType("mlflow.models")
+    eval_pkg = types.ModuleType("mlflow.models.evaluation")
+    meb = types.ModuleType("mlflow.models.evaluation.base")
+
+    @contextmanager
+    def _placeholder_start_run():
+        yield "stub-run-id"
+
+    meb._start_run_or_reuse_active_run = _placeholder_start_run
+    sys.modules["mlflow.models"] = models_pkg
+    sys.modules["mlflow.models.evaluation"] = eval_pkg
+    sys.modules["mlflow.models.evaluation.base"] = meb
     genai_mod = types.ModuleType("mlflow.genai")
     genai_mod.evaluate = MagicMock()
     sys.modules["mlflow.genai"] = genai_mod

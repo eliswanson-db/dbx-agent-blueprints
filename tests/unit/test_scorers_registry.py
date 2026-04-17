@@ -1,5 +1,11 @@
 """Scorer registry parity with E-01."""
-from backend.scorers.registry import get_scorers, scorer_names_for_approach, judge_model_uri
+from backend.scorers.registry import (
+    get_scorers,
+    scorer_names_for_approach,
+    judge_model_uri,
+    _extract_retrieval_chunks_from_outputs,
+    _local_eval_trace_cache,
+)
 
 
 def test_get_scorers_r02_includes_retrieval():
@@ -23,3 +29,19 @@ def test_judge_model_uri_format():
 def test_a02_scorers():
     s = get_scorers("A02")
     assert len(s) >= 5
+
+
+def test_extract_retrieval_chunks_from_outputs():
+    assert _extract_retrieval_chunks_from_outputs(None) == []
+    assert _extract_retrieval_chunks_from_outputs({}) == []
+    assert _extract_retrieval_chunks_from_outputs({"retrieved_context": ["a", "b"]}) == [
+        {"page_content": "a", "metadata": {}},
+        {"page_content": "b", "metadata": {}},
+    ]
+    assert _extract_retrieval_chunks_from_outputs(
+        {"retrieved_context": [{"page_content": "x", "metadata": {"doc_uri": "u"}}]}
+    ) == [{"page_content": "x", "metadata": {"doc_uri": "u"}}]
+
+
+def test_local_eval_trace_cache_is_dict():
+    assert isinstance(_local_eval_trace_cache, dict)

@@ -7,18 +7,18 @@ import os
 from databricks_langchain import ChatDatabricks, UCFunctionToolkit
 from langgraph.prebuilt import create_react_agent
 
-LLM_ENDPOINT = os.getenv("LLM_ENDPOINT", "databricks-meta-llama-3-3-70b-instruct")
-CATALOG = os.getenv("CATALOG", "agentbench")
+LLM_ENDPOINT = os.getenv("LLM_ENDPOINT", "databricks-claude-sonnet-4-6")
+CATALOG = os.getenv("CATALOG", "eswanson_demo")
 SCHEMA = os.getenv("SCHEMA", "clinical_trials")
 
 UC_FUNCTION_NAMES = [
     f"{CATALOG}.{SCHEMA}.get_ae_summary",
-    f"{CATALOG}.{SCHEMA}.get_enrollment_stats",
-    f"{CATALOG}.{SCHEMA}.get_lab_summary",
-    f"{CATALOG}.{SCHEMA}.get_site_summary",
-    f"{CATALOG}.{SCHEMA}.get_trial_overview",
-    f"{CATALOG}.{SCHEMA}.get_amendment_history",
-    f"{CATALOG}.{SCHEMA}.search_trials",
+    f"{CATALOG}.{SCHEMA}.get_enrollment_funnel",
+    f"{CATALOG}.{SCHEMA}.get_lab_trends",
+    f"{CATALOG}.{SCHEMA}.get_site_performance",
+    f"{CATALOG}.{SCHEMA}.get_patient_cohort",
+    f"{CATALOG}.{SCHEMA}.search_protocol_amendments",
+    f"{CATALOG}.{SCHEMA}.get_survival_stats",
     f"{CATALOG}.{SCHEMA}.compare_arms",
 ]
 

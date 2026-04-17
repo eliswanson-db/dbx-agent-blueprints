@@ -1,7 +1,7 @@
 variables:
   catalog:
     description: Unity Catalog name for AgentBench
-    default: agentbench
+    default: eswanson_demo
 
   schema:
     description: Primary schema for clinical trial tables
@@ -11,13 +11,17 @@ variables:
     description: SQL Warehouse ID for queries and Genie
     default: "3abb59fcfb739e0d"
 
+  genie_space_id:
+    description: Genie Space ID for R03/R04/R09 (leave empty to auto-resolve from genie_config table)
+    default: ""
+
   vector_search_endpoint:
     description: Vector Search endpoint name
     default: agentbench_vs_endpoint
 
   model_serving_endpoint:
     description: Foundation model serving endpoint
-    default: databricks-claude-sonnet-4-5
+    default: databricks-claude-sonnet-4-6
 
   cluster_node_type:
     description: Node type for job clusters

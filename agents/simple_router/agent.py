@@ -7,8 +7,8 @@ import os
 from databricks_langchain import ChatDatabricks
 from databricks.vector_search.client import VectorSearchClient
 
-LLM_ENDPOINT = os.getenv("LLM_ENDPOINT", "databricks-meta-llama-3-3-70b-instruct")
-CATALOG = os.getenv("CATALOG", "agentbench")
+LLM_ENDPOINT = os.getenv("LLM_ENDPOINT", "databricks-claude-sonnet-4-6")
+CATALOG = os.getenv("CATALOG", "eswanson_demo")
 SCHEMA = os.getenv("SCHEMA", "clinical_trials")
 GENIE_SPACE_ID = os.getenv("GENIE_SPACE_ID", "")
 VS_INDEX = f"{CATALOG}.{SCHEMA}.vs_protocols_dense"
