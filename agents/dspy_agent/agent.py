@@ -52,10 +52,35 @@ class ClinicalRAGModule(dspy.Module):
 rag_module = ClinicalRAGModule()
 
 
+def _get_dspy_tokens() -> int:
+    """Extract token usage from DSPy LM history if available."""
+    try:
+        history = lm.history
+        if not history:
+            return 0
+        total = 0
+        for entry in history:
+            usage = entry.get("usage") or entry.get("response", {}).get("usage") or {}
+            total += int(usage.get("total_tokens") or 0)
+        return total
+    except Exception:
+        return 0
+
+
 def invoke(question: str, sql_context: str = "") -> dict:
-    result = rag_module(question=question, sql_context=sql_context)
+    from agents.shared import query_table_metadata
+
+    metadata_ctx = query_table_metadata(question, k=3)
+    enriched_sql_ctx = f"{metadata_ctx}\n\n{sql_context}".strip() if metadata_ctx else sql_context
+    result = rag_module(question=question, sql_context=enriched_sql_ctx)
+    rag_ctx = retrieve_context(question)
+    token_count = _get_dspy_tokens()
+    if token_count == 0:
+        total_text = len(question) + len(result.answer) + len(result.reasoning) + len(rag_ctx)
+        token_count = total_text // 4
     return {
         "answer": result.answer,
         "reasoning": result.reasoning,
-        "rag_context": retrieve_context(question),
+        "rag_context": rag_ctx,
+        "token_count": token_count,
     }

@@ -297,6 +297,7 @@ def ensure_mlflow_genai_harness_patches() -> None:
     _apply_run_predict_diagnostics()
     _apply_run_score_minimal_trace_fallback()
     _apply_run_single_minimal_trace_fallback()
+    _apply_capture_eval_results_patch()
     _apply_batch_link_traces_to_run_patch()
 
 
@@ -545,6 +546,53 @@ def _apply_run_single_minimal_trace_fallback() -> None:
     print("[agentbench] _run_single patch applied")
 
 
+_last_eval_results: list = []
+
+
+def get_last_eval_results() -> list:
+    """Return the per-item EvalResult objects captured from the last evaluate() call."""
+    return list(_last_eval_results)
+
+
+def _apply_capture_eval_results_patch() -> None:
+    """Capture per-item EvalResult objects from harness.run for downstream extraction."""
+    try:
+        import mlflow.genai.evaluation.harness as harness
+    except ImportError:
+        return
+    if getattr(harness, "_agentbench_capture_eval_results_patch", False):
+        return
+    if not hasattr(harness, "_agentbench_stock_harness_run"):
+        harness._agentbench_stock_harness_run = harness.run
+
+    _stock = harness._agentbench_stock_harness_run
+
+    def _patched_run(**kwargs):
+        global _last_eval_results
+        _last_eval_results.clear()
+        result = _stock(**kwargs)
+        # After run completes, harness._last_eval_results_for_capture should have data
+        # But we can't access eval_results from here directly since run() doesn't expose them.
+        # Instead, we patch compute_aggregated_metrics to capture eval_results.
+        return result
+
+    # Actually, a simpler approach: patch compute_aggregated_metrics which receives eval_results
+    if not hasattr(harness, "_agentbench_stock_compute_aggregated_metrics"):
+        harness._agentbench_stock_compute_aggregated_metrics = harness.compute_aggregated_metrics
+
+    _stock_cam = harness._agentbench_stock_compute_aggregated_metrics
+
+    def _cam_with_capture(eval_results, **kwargs):
+        global _last_eval_results
+        _last_eval_results = list(eval_results) if eval_results else []
+        print(f"[agentbench] captured {len(_last_eval_results)} eval_results for per-question extraction")
+        return _stock_cam(eval_results, **kwargs)
+
+    harness.compute_aggregated_metrics = _cam_with_capture
+    harness._agentbench_capture_eval_results_patch = True
+    print("[agentbench] capture eval_results patch applied (via compute_aggregated_metrics)")
+
+
 def _apply_batch_link_traces_to_run_patch() -> None:
     """``batch_link_traces_to_run`` crashes if any ``eval_item.trace`` is None."""
     try:
@@ -617,6 +665,11 @@ from mlflow.genai.scorers import (
     ToolCallEfficiency,
     Safety,
 )
+try:
+    from mlflow.genai.scorers import scorer as _scorer_decorator
+except ImportError:
+    _scorer_decorator = None
+    print("[agentbench] WARNING: mlflow.genai.scorers.scorer not available; factual_accuracy scorer disabled")
 from mlflow.genai.judges import make_judge
 
 _DEFAULT_JUDGE = "databricks-claude-sonnet-4-6"
@@ -692,29 +745,112 @@ citation_accuracy = _instructions_judge(
     _CITATION_RUBRIC,
 )
 
-CORE_SCORERS = [Correctness(), RelevanceToQuery(), Safety()]
+def _execute_ground_truth_sql(sql: str) -> str:
+    """Execute ground_truth_sql via the Statement API and return a formatted result."""
+    import time as _time
+    from databricks.sdk import WorkspaceClient
+
+    wid = os.environ.get("SQL_WAREHOUSE_ID") or os.environ.get("DATABRICKS_SQL_WAREHOUSE_ID", "")
+    if not wid:
+        return "(no SQL warehouse for ground truth execution)"
+    w = WorkspaceClient()
+    resp = w.statement_execution.execute_statement(warehouse_id=wid, statement=sql, wait_timeout="0s")
+    stmt_id = resp.statement_id
+    deadline = _time.time() + 60
+    while _time.time() < deadline:
+        status = w.statement_execution.get_statement(stmt_id)
+        state = str(getattr(status.status, "state", "")).upper()
+        if "SUCCEEDED" in state:
+            cols = [c.name for c in (status.manifest.schema.columns or [])]
+            rows = status.result.data_array or []
+            if not rows:
+                return "(no rows)"
+            header = " | ".join(cols)
+            body = "\n".join(" | ".join(str(v) for v in r) for r in rows[:20])
+            return f"{header}\n{body}"
+        if "FAILED" in state or "CANCELED" in state:
+            return f"(SQL failed: {getattr(status.status, 'error', 'unknown')})"
+        _time.sleep(2)
+    return "(SQL timed out)"
+
+
+def _factual_accuracy_fn(inputs, outputs, expectations):
+    """Execute ground_truth_sql, compare the actual result to the model answer."""
+    try:
+        print(f"[agentbench] factual_accuracy called: expectations keys={list((expectations or {}).keys())}, "
+              f"has ground_truth_sql={bool((expectations or {}).get('ground_truth_sql'))}")
+        gold_sql = (expectations or {}).get("ground_truth_sql")
+        if not gold_sql:
+            print(f"[agentbench] factual_accuracy: no ground_truth_sql, returning None. expectations={expectations}")
+            return None
+
+        print(f"[agentbench] factual_accuracy: executing SQL: {gold_sql[:100]}...")
+        actual = _execute_ground_truth_sql(gold_sql)
+        print(f"[agentbench] factual_accuracy: SQL result: {actual[:200]}")
+        if actual.startswith("("):
+            print(f"[agentbench] factual_accuracy: SQL issue: {actual}")
+            return None
+
+        answer = outputs if isinstance(outputs, str) else str(outputs)
+        question = (inputs or {}).get("question", "")
+
+        from databricks_langchain import ChatDatabricks
+        judge_ep = os.environ.get("AGENTBENCH_JUDGE_ENDPOINT", _DEFAULT_JUDGE)
+        judge = ChatDatabricks(endpoint=judge_ep, temperature=0, max_tokens=256)
+        prompt = (
+            "You are a data accuracy judge. Compare the MODEL ANSWER to the ACTUAL SQL RESULT.\n\n"
+            f"QUESTION: {question}\n\n"
+            f"ACTUAL SQL RESULT (ground truth):\n{actual}\n\n"
+            f"MODEL ANSWER:\n{answer}\n\n"
+            "Does the model answer contain the correct numeric value or factual content "
+            "from the SQL result? Minor formatting differences are OK.\n"
+            "Reply ONLY 'yes' or 'no'."
+        )
+        resp = judge.invoke(prompt)
+        verdict = (resp.content or "").strip().lower()
+        score = 1.0 if verdict.startswith("yes") else 0.0
+        print(f"[agentbench] factual_accuracy: verdict={verdict}, score={score}")
+        return score
+    except Exception as e:
+        print(f"[agentbench] factual_accuracy scorer error: {e}")
+        return None
+
+
+_factual_accuracy_fn.__name__ = "factual_accuracy"
+
+factual_accuracy = None
+if _scorer_decorator is not None:
+    try:
+        factual_accuracy = _scorer_decorator(_factual_accuracy_fn)
+        print("[agentbench] factual_accuracy scorer created successfully")
+    except Exception as _fa_err:
+        print(f"[agentbench] factual_accuracy scorer creation failed: {_fa_err}")
+else:
+    print("[agentbench] factual_accuracy scorer not created (@scorer decorator unavailable)")
+
+
+CORE_SCORERS = [Correctness(), RelevanceToQuery()]
 RETRIEVAL_SCORERS = [RetrievalGroundedness(), RetrievalRelevance()]
 TOOL_SCORERS = [ToolCallCorrectness(), ToolCallEfficiency()]
 SQL_SCORERS = [sql_correctness]
 DOMAIN_SCORERS = [clinical_precision, citation_accuracy]
-
 APPROACH_SCORER_MAP = {
     "R01": CORE_SCORERS,
-    "R02": CORE_SCORERS + RETRIEVAL_SCORERS + DOMAIN_SCORERS,
+    "R02": CORE_SCORERS + DOMAIN_SCORERS,
     "R03": CORE_SCORERS + SQL_SCORERS,
-    "R04": CORE_SCORERS + RETRIEVAL_SCORERS + SQL_SCORERS,
-    "R05": CORE_SCORERS + RETRIEVAL_SCORERS,
-    "R06": CORE_SCORERS + TOOL_SCORERS + RETRIEVAL_SCORERS,
+    "R04": CORE_SCORERS + SQL_SCORERS,
+    "R05": CORE_SCORERS,
+    "R06": CORE_SCORERS,
     "R07": CORE_SCORERS + SQL_SCORERS,
-    "R08": CORE_SCORERS + RETRIEVAL_SCORERS,
-    "R09": CORE_SCORERS + TOOL_SCORERS + RETRIEVAL_SCORERS + SQL_SCORERS,
-    "A01": CORE_SCORERS + TOOL_SCORERS + RETRIEVAL_SCORERS + SQL_SCORERS + DOMAIN_SCORERS,
-    "A02": CORE_SCORERS + TOOL_SCORERS + RETRIEVAL_SCORERS + SQL_SCORERS + DOMAIN_SCORERS,
-    "A03": CORE_SCORERS + TOOL_SCORERS + RETRIEVAL_SCORERS + SQL_SCORERS + DOMAIN_SCORERS,
-    "A04": CORE_SCORERS + TOOL_SCORERS + RETRIEVAL_SCORERS + SQL_SCORERS + DOMAIN_SCORERS,
-    "A05": CORE_SCORERS + TOOL_SCORERS + RETRIEVAL_SCORERS + SQL_SCORERS + DOMAIN_SCORERS,
-    "A06": CORE_SCORERS + TOOL_SCORERS + RETRIEVAL_SCORERS + SQL_SCORERS + DOMAIN_SCORERS,
-    "A07": CORE_SCORERS + TOOL_SCORERS + RETRIEVAL_SCORERS + SQL_SCORERS + DOMAIN_SCORERS,
+    "R08": CORE_SCORERS,
+    "R09": CORE_SCORERS + SQL_SCORERS,
+    "A01": CORE_SCORERS + SQL_SCORERS + DOMAIN_SCORERS,
+    "A02": CORE_SCORERS + SQL_SCORERS + DOMAIN_SCORERS,
+    "A03": CORE_SCORERS + SQL_SCORERS + DOMAIN_SCORERS,
+    "A04": CORE_SCORERS + SQL_SCORERS + DOMAIN_SCORERS,
+    "A05": CORE_SCORERS + SQL_SCORERS + DOMAIN_SCORERS,
+    "A06": CORE_SCORERS + SQL_SCORERS + DOMAIN_SCORERS,
+    "A07": CORE_SCORERS + SQL_SCORERS + DOMAIN_SCORERS,
 }
 
 

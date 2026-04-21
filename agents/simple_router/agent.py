@@ -10,11 +10,33 @@ from databricks.vector_search.client import VectorSearchClient
 LLM_ENDPOINT = os.getenv("LLM_ENDPOINT", "databricks-claude-sonnet-4-6")
 CATALOG = os.getenv("CATALOG", "eswanson_demo")
 SCHEMA = os.getenv("SCHEMA", "clinical_trials")
-GENIE_SPACE_ID = os.getenv("GENIE_SPACE_ID", "")
 VS_INDEX = f"{CATALOG}.{SCHEMA}.vs_protocols_dense"
 
-llm = ChatDatabricks(endpoint=LLM_ENDPOINT, temperature=0, max_tokens=2048)
+_base_llm = ChatDatabricks(endpoint=LLM_ENDPOINT, temperature=0, max_tokens=2048)
 vsc = VectorSearchClient(disable_notice=True)
+_token_accumulator = [0]
+
+
+def _extract_tokens(resp) -> int:
+    meta = getattr(resp, "response_metadata", {}) or {}
+    usage = meta.get("token_usage") or meta.get("usage") or {}
+    return int(usage.get("total_tokens") or usage.get("total_token_count") or 0)
+
+
+class _TokenTrackingLLM:
+    def __init__(self, base):
+        self._base = base
+
+    def invoke(self, *args, **kwargs):
+        resp = self._base.invoke(*args, **kwargs)
+        _token_accumulator[0] += _extract_tokens(resp)
+        return resp
+
+    def __getattr__(self, name):
+        return getattr(self._base, name)
+
+
+llm = _TokenTrackingLLM(_base_llm)
 
 CLASSIFY_PROMPT = """Classify this question into exactly one category:
 - "structured": needs counts, aggregates, specific trial data from tables
@@ -32,33 +54,52 @@ def classify(question: str) -> str:
 
 
 def rag_answer(question: str) -> dict:
+    from agents.shared import query_table_metadata
+
     idx = vsc.get_index(index_name=VS_INDEX)
     resp = idx.similarity_search(query_text=question, columns=["rationale_text"], num_results=5)
     chunks = [row[0] for row in resp.get("result", {}).get("data_array", [])]
-    context = "\n\n---\n\n".join(chunks)
+    metadata_ctx = query_table_metadata(question, k=3)
+    context_parts = []
+    if metadata_ctx:
+        context_parts.append(f"Data Dictionary:\n{metadata_ctx}")
+    context_parts.append("\n\n---\n\n".join(chunks))
+    context = "\n\n".join(context_parts)
     answer_resp = llm.invoke(f"Context:\n{context}\n\nQuestion: {question}\nAnswer:")
     return {"answer": answer_resp.content, "retrieved_context": chunks}
 
 
-def invoke(question: str, genie_fn=None) -> dict:
-    """Route question to appropriate handler.
+def genie_answer(question: str) -> dict:
+    from agents.shared import query_genie
+    return query_genie(question)
 
-    genie_fn: optional callable(question) -> dict with keys: answer, sql
-    """
+
+def invoke(question: str) -> dict:
+    _token_accumulator[0] = 0
     route = classify(question)
-    if route == "structured" and genie_fn:
-        genie_out = genie_fn(question)
-        return {"answer": genie_out.get("answer", ""), "route": route, "sql_generated": genie_out.get("sql")}
+    if route == "structured":
+        genie_out = genie_answer(question)
+        answer = genie_out["answer"]
+        token_count = _token_accumulator[0] or (len(question) + len(answer)) // 4
+        return {"answer": answer, "route": route, "sql_generated": genie_out.get("sql"), "token_count": token_count}
     elif route == "unstructured":
         rag_out = rag_answer(question)
-        return {"answer": rag_out["answer"], "route": route, "retrieved_context": rag_out["retrieved_context"]}
+        answer = rag_out["answer"]
+        token_count = _token_accumulator[0]
+        if token_count == 0:
+            ctx_len = sum(len(c) for c in rag_out.get("retrieved_context", []))
+            token_count = (len(question) + ctx_len + len(answer)) // 4
+        return {"answer": answer, "route": route, "retrieved_context": rag_out["retrieved_context"], "token_count": token_count}
     else:
         rag_out = rag_answer(question)
-        genie_answer = ""
-        if genie_fn:
-            genie_out = genie_fn(question)
-            genie_answer = genie_out.get("answer", "")
+        genie_out = genie_answer(question)
         merge = llm.invoke(
-            f"Structured: {genie_answer}\nNarrative: {rag_out['answer']}\n\nQuestion: {question}\nSynthesized answer:"
+            f"Structured data:\n{genie_out['answer']}\n\n"
+            f"Narrative context:\n{rag_out['answer']}\n\n"
+            f"Question: {question}\nSynthesized answer:"
         )
-        return {"answer": merge.content, "route": route, "retrieved_context": rag_out["retrieved_context"]}
+        token_count = _token_accumulator[0]
+        if token_count == 0:
+            ctx_len = sum(len(c) for c in rag_out.get("retrieved_context", []))
+            token_count = (len(question) + len(genie_out["answer"]) + ctx_len + len(merge.content)) // 4
+        return {"answer": merge.content, "route": route, "retrieved_context": rag_out["retrieved_context"], "token_count": token_count}

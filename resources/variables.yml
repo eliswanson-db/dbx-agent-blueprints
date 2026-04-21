@@ -27,20 +27,24 @@ variables:
     description: Node type for job clusters
     default: i3.xlarge
 
+  benchmark_max_questions:
+    description: "Max questions per approach (0 = all ~190). 5 for dev; 20+ for production runs"
+    default: "10"
+
   benchmark_mode:
     description: "Benchmark mode: 'full' for all approaches/questions, 'quick_test' for 3 approaches x 5 questions"
     default: full
 
   deploy_approaches:
-    description: "Comma-separated short_ids to deploy — includes R02/R04/R09 retrieval triplet + R02 vs A02 showcase"
-    default: "R01,R02,R03,R04,R09,A01,A02,A04"
+    description: "Comma-separated short_ids to deploy — all deployable approaches"
+    default: "X01,X02,X03,X04,X05,X07,X08,R03,A04"
 
   benchmark_approaches:
     description: >-
       Comma-separated short_ids for the agentbench_benchmark job (E-02 only). Independent of deploy_approaches:
       deploy every endpoint you need; benchmark a subset to save time and cost. Default matches deploy_approaches
       for a full run; override e.g. to R02,A02 for a narrow E2E check.
-    default: "R01,R02,R03,R04,R09,A01,A02,A04"
+    default: "X01,X02,X03,X04,X05,X07,X08,R03,A04"
 
   quick_test_preset:
     description: "E-02 preset when mode=quick_test and approaches is blank: default (R02,A02,R03) or retrieval_triplet (R02,R04,R09)"

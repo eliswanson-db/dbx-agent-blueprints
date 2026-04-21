@@ -15,7 +15,7 @@
 
 # COMMAND ----------
 
-dbutils.widgets.text("catalog", "agentbench", "Catalog")
+dbutils.widgets.text("catalog", "eswanson_demo", "Catalog")
 dbutils.widgets.text("schema", "clinical_trials", "Schema")
 
 catalog = dbutils.widgets.get("catalog")

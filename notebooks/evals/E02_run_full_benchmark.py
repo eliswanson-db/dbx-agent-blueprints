@@ -26,7 +26,7 @@ import os
 # and raises: RuntimeError: generator didn't stop after throw()
 os.environ["MLFLOW_GENAI_EVAL_SKIP_TRACE_VALIDATION"] = "true"
 
-dbutils.widgets.text("catalog", "agentbench", "Catalog")
+dbutils.widgets.text("catalog", "eswanson_demo", "Catalog")
 dbutils.widgets.text("schema", "clinical_trials", "Schema")
 dbutils.widgets.text("approaches", "", "Comma-separated approach short_ids (blank = all)")
 dbutils.widgets.dropdown("mode", "full", ["full", "quick_test"], "Benchmark mode")
@@ -40,6 +40,7 @@ dbutils.widgets.text("max_questions", "0", "Max questions (0 = all)")
 dbutils.widgets.text("usd_per_1k_input", "0", "USD per 1k input/prompt tokens (0 = use blended only)")
 dbutils.widgets.text("usd_per_1k_output", "0", "USD per 1k output/completion tokens (0 = use blended only)")
 dbutils.widgets.text("usd_per_1k_tokens", "0.003", "Blended USD per 1k total tokens if split rates unused")
+dbutils.widgets.text("sql_warehouse_id", "", "SQL warehouse for factual accuracy scorer")
 
 catalog = dbutils.widgets.get("catalog")
 schema = dbutils.widgets.get("schema")
@@ -81,6 +82,7 @@ if _e02_root not in sys.path:
     sys.path.insert(0, _e02_root)
 from backend.scorers.registry import (
     ensure_mlflow_genai_harness_patches,
+    get_last_eval_results,
     get_scorers,
     judge_model_uri,
     refresh_mlflow_request_ids,
@@ -107,6 +109,7 @@ from backend.services.serving_trace import append_serving_trace_salt_to_user_mes
 # COMMAND ----------
 
 import json
+import re
 import time
 import uuid
 import hashlib
@@ -115,6 +118,8 @@ import mlflow
 from collections import defaultdict
 from databricks.sdk import WorkspaceClient
 from databricks_openai import DatabricksOpenAI
+
+_TOKEN_TAG_RE = re.compile(r"\[agentbench_tokens:(\d+)\]")
 
 w = WorkspaceClient()
 _oai = DatabricksOpenAI()
@@ -174,13 +179,23 @@ def _build_predict_fn(endpoint_name: str, approach_id: str):
             answer = resp_raw["choices"][0]["message"]["content"] or ""
         elif resp_raw.get("messages"):
             answer = resp_raw["messages"][-1].get("content", "") or ""
-        if not _call_metrics:
-            print(f"[agentbench] answer ({len(answer)} chars): {answer[:200]}")
+        # Extract agent-reported token count from embedded tag, strip it from answer
+        token_count = 0
         usage = resp.usage
-        token_count = usage.total_tokens if usage else 0
+        tag_match = _TOKEN_TAG_RE.search(answer)
+        if tag_match:
+            token_count = int(tag_match.group(1))
+            answer = _TOKEN_TAG_RE.sub("", answer).rstrip()
+        if token_count == 0:
+            token_count = usage.total_tokens if usage else 0
+        if token_count == 0:
+            token_count = (len(wire) + len(answer)) // 4
+        if not _call_metrics:
+            print(f"[agentbench] answer ({len(answer)} chars, {token_count} tokens): {answer[:200]}")
         est_cost = _estimate_cost_usd(usage, token_count, usd_per_1k_input, usd_per_1k_output, usd_per_1k_tokens)
         _call_metrics.append({
             "question": question,
+            "answer": answer,
             "latency_ms": latency,
             "token_count": token_count,
             "estimated_cost_usd": est_cost,
@@ -267,12 +282,75 @@ def run_approach_benchmark(approach_fn, approach_name, dataset, scorers=None, pa
         return results, rid
 
 
+def _run_factual_accuracy(question: str, answer: str, gold_sql: str) -> float | None:
+    """Execute gold SQL, compare result to model answer via LLM judge. Returns 1.0/0.0 or None."""
+    import time as _time
+    wid = dbutils.widgets.get("sql_warehouse_id")
+    if not wid:
+        print("  [agentbench] factual_accuracy: no warehouse ID")
+        return None
+    resp = w.statement_execution.execute_statement(warehouse_id=wid, statement=gold_sql, wait_timeout="0s")
+    stmt_id = resp.statement_id
+    deadline = _time.time() + 60
+    actual = None
+    while _time.time() < deadline:
+        status = w.statement_execution.get_statement(stmt_id)
+        state = str(getattr(status.status, "state", "")).upper()
+        if "SUCCEEDED" in state:
+            cols = [c.name for c in (status.manifest.schema.columns or [])]
+            rows = status.result.data_array or []
+            if not rows:
+                actual = "(no rows)"
+            else:
+                header = " | ".join(cols)
+                body = "\n".join(" | ".join(str(v) for v in r) for r in rows[:20])
+                actual = f"{header}\n{body}"
+            break
+        if "FAILED" in state or "CANCELED" in state:
+            print(f"  [agentbench] factual_accuracy SQL failed: {getattr(status.status, 'error', '')}")
+            return None
+        _time.sleep(2)
+    if actual is None:
+        print("  [agentbench] factual_accuracy SQL timed out")
+        return None
+    if actual.startswith("("):
+        return None
+    judge_ep = os.environ.get("AGENTBENCH_JUDGE_ENDPOINT", "databricks-claude-sonnet-4-6")
+    prompt = (
+        "You are a data accuracy judge. Your job is to determine whether the MODEL ANSWER "
+        "is consistent with the ACTUAL DATA from the database.\n\n"
+        f"QUESTION: {question}\n\n"
+        f"ACTUAL DATA (ground truth from SQL):\n{actual}\n\n"
+        f"MODEL ANSWER:\n{answer}\n\n"
+        "Scoring criteria:\n"
+        "- 'yes' if the model answer contains the key factual content from the SQL result "
+        "(correct counts, values, names, trends). Minor rounding, formatting, or extra "
+        "context is fine.\n"
+        "- 'no' if the model answer states wrong numbers, missing key facts, contradicts "
+        "the data, or clearly fabricates information not in the data.\n"
+        "- If the model says it cannot answer or has no data, that's 'no' (the data exists).\n\n"
+        "Reply ONLY 'yes' or 'no'."
+    )
+    resp = _oai.chat.completions.create(
+        model=judge_ep,
+        messages=[{"role": "user", "content": prompt}],
+        temperature=0, max_tokens=16,
+    )
+    verdict = (resp.choices[0].message.content or "").strip().lower()
+    print(f"  [agentbench] factual_accuracy judge: q={question[:60]}... verdict={verdict}")
+    return 1.0 if verdict.startswith("yes") else 0.0
+
+
 def flatten_results(results, approach_name, run_id, eval_rows, call_metrics):
     """Convert mlflow.genai.evaluate results + operational metrics into flat rows.
 
-    Emits per-scorer rows (tier="all") from results.metrics, plus synthetic
-    latency_ms_mean, token_count_mean, and estimated_cost_usd_mean rows broken down by tier.
+    Emits:
+    1. Per-scorer aggregate rows (question_tier="all") from results.metrics
+    2. Synthetic latency/token/cost rows broken down by question tier
+    3. Per-question scorer detail rows (question_tier=L1/L2/L3/L4) from results.result_df
     """
+    import math
+
     flat = []
     all_latencies = [m["latency_ms"] for m in call_metrics]
     all_tokens = [m["token_count"] for m in call_metrics]
@@ -281,12 +359,12 @@ def flatten_results(results, approach_name, run_id, eval_rows, call_metrics):
     mean_tok = sum(all_tokens) / len(all_tokens) if all_tokens else 0.0
     mean_cost = sum(all_costs) / len(all_costs) if all_costs else 0.0
 
-    def _row(tier, scorer, score, lat, tok, cost):
+    def _row(tier, scorer, score, lat, tok, cost, question_tier="all"):
         return {
             "approach": approach_name, "tier": tier, "scorer": scorer,
             "score": float(score) if score is not None else 0.0,
             "run_id": run_id, "latency_ms": lat, "token_count": int(tok),
-            "estimated_cost_usd": float(cost),
+            "estimated_cost_usd": float(cost), "question_tier": question_tier,
         }
 
     for metric_name, value in (results.metrics or {}).items():
@@ -295,6 +373,11 @@ def flatten_results(results, approach_name, run_id, eval_rows, call_metrics):
     flat.append(_row("all", "latency_ms_mean", mean_lat, mean_lat, mean_tok, mean_cost))
     flat.append(_row("all", "token_count_mean", mean_tok, mean_lat, mean_tok, mean_cost))
     flat.append(_row("all", "estimated_cost_usd_mean", mean_cost, mean_lat, mean_tok, mean_cost))
+
+    correctness_val = (results.metrics or {}).get("correctness/mean", 0.0)
+    if mean_tok > 0 and correctness_val:
+        efficiency = float(correctness_val) / (mean_tok / 1000.0)
+        flat.append(_row("all", "quality_per_1k_tokens", efficiency, mean_lat, mean_tok, mean_cost))
 
     q_to_tier = {r.get("question", ""): r.get("tier", "all") for r in eval_rows}
     tier_metrics = defaultdict(lambda: {"latencies": [], "tokens": [], "costs": []})
@@ -308,9 +391,72 @@ def flatten_results(results, approach_name, run_id, eval_rows, call_metrics):
         t_lat = sum(vals["latencies"]) / len(vals["latencies"]) if vals["latencies"] else 0.0
         t_tok = sum(vals["tokens"]) / len(vals["tokens"]) if vals["tokens"] else 0.0
         t_cost = sum(vals["costs"]) / len(vals["costs"]) if vals["costs"] else 0.0
-        flat.append(_row(tier, "latency_ms_mean", t_lat, t_lat, t_tok, t_cost))
-        flat.append(_row(tier, "token_count_mean", t_tok, t_lat, t_tok, t_cost))
-        flat.append(_row(tier, "estimated_cost_usd_mean", t_cost, t_lat, t_tok, t_cost))
+        flat.append(_row(tier, "latency_ms_mean", t_lat, t_lat, t_tok, t_cost, question_tier=tier))
+        flat.append(_row(tier, "token_count_mean", t_tok, t_lat, t_tok, t_cost, question_tier=tier))
+        flat.append(_row(tier, "estimated_cost_usd_mean", t_cost, t_lat, t_tok, t_cost, question_tier=tier))
+
+    # Per-question scorer detail rows from captured EvalResult objects
+    captured = get_last_eval_results()
+    print(f"  [agentbench] captured eval_results: {len(captured)} items")
+    if captured:
+        per_q_count = 0
+        for idx, er in enumerate(captured):
+            ei = er.eval_item
+            inputs = ei.inputs if isinstance(ei.inputs, dict) else {}
+            q = inputs.get("question", "")
+            qtier = q_to_tier.get(q, "unknown")
+            cm = call_metrics[idx] if idx < len(call_metrics) else {}
+            for a in getattr(er, "assessments", []):
+                name = getattr(a, "name", None)
+                val = getattr(a, "value", None)
+                if name and val is not None:
+                    numeric_val = None
+                    if isinstance(val, bool):
+                        numeric_val = 1.0 if val else 0.0
+                    elif isinstance(val, (int, float)) and not math.isnan(val):
+                        numeric_val = float(val)
+                    elif isinstance(val, str) and val.lower() in ("yes", "true"):
+                        numeric_val = 1.0
+                    elif isinstance(val, str) and val.lower() in ("no", "false"):
+                        numeric_val = 0.0
+                    if numeric_val is not None:
+                        flat.append(_row(
+                            qtier, f"{name}_per_q", numeric_val,
+                            cm.get("latency_ms", 0), cm.get("token_count", 0),
+                            cm.get("estimated_cost_usd", 0), question_tier=qtier,
+                        ))
+                        per_q_count += 1
+        print(f"  [agentbench] Extracted {per_q_count} per-question scorer rows across {len(captured)} questions")
+
+    # --- Post-eval factual accuracy: execute ground_truth_sql and judge answers ---
+    fa_scores = []
+    q_to_sql = {r.get("question", ""): r.get("ground_truth_sql") for r in eval_rows}
+    sql_count = sum(1 for v in q_to_sql.values() if v)
+    print(f"  [agentbench] factual_accuracy: {len(call_metrics)} calls, {sql_count} with ground_truth_sql")
+    for cm in call_metrics:
+        q = cm.get("question", "")
+        gold_sql = q_to_sql.get(q)
+        if not gold_sql:
+            continue
+        answer = cm.get("answer", "")
+        qtier = q_to_tier.get(q, "unknown")
+        try:
+            fa_score = _run_factual_accuracy(q, answer, gold_sql)
+            if fa_score is not None:
+                fa_scores.append(fa_score)
+                flat.append(_row(
+                    qtier, "factual_accuracy_per_q", fa_score,
+                    cm.get("latency_ms", 0), cm.get("token_count", 0),
+                    cm.get("estimated_cost_usd", 0), question_tier=qtier,
+                ))
+        except Exception as e:
+            print(f"  [agentbench] factual_accuracy error for q={q[:60]}: {e}")
+    if fa_scores:
+        fa_mean = sum(fa_scores) / len(fa_scores)
+        flat.append(_row("all", "factual_accuracy/mean", fa_mean, mean_lat, mean_tok, mean_cost))
+        print(f"  [agentbench] factual_accuracy: {fa_mean:.3f} ({len(fa_scores)} questions scored)")
+    else:
+        print(f"  [agentbench] factual_accuracy: no questions had ground_truth_sql (checked {len(call_metrics)} calls, {len(q_to_sql)} sql mappings)")
 
     return flat
 
@@ -318,17 +464,15 @@ def flatten_results(results, approach_name, run_id, eval_rows, call_metrics):
 _schema_migrated = False
 
 def _ensure_benchmark_schema():
-    """Add latency_ms / token_count / estimated_cost_usd columns if the table predates them."""
+    """Add columns if the table predates them."""
     global _schema_migrated
     if _schema_migrated:
         return
     cols = {r.col_name for r in spark.sql(f"DESCRIBE TABLE {BENCHMARK_TABLE}").collect()}
-    if "latency_ms" not in cols:
-        spark.sql(f"ALTER TABLE {BENCHMARK_TABLE} ADD COLUMNS (latency_ms DOUBLE)")
-    if "token_count" not in cols:
-        spark.sql(f"ALTER TABLE {BENCHMARK_TABLE} ADD COLUMNS (token_count INT)")
-    if "estimated_cost_usd" not in cols:
-        spark.sql(f"ALTER TABLE {BENCHMARK_TABLE} ADD COLUMNS (estimated_cost_usd DOUBLE)")
+    for col, dtype in [("latency_ms", "DOUBLE"), ("token_count", "INT"),
+                       ("estimated_cost_usd", "DOUBLE"), ("question_tier", "STRING")]:
+        if col not in cols:
+            spark.sql(f"ALTER TABLE {BENCHMARK_TABLE} ADD COLUMNS ({col} {dtype})")
     _schema_migrated = True
 
 def write_results_to_delta(rows: list[dict]):
@@ -341,13 +485,16 @@ def write_results_to_delta(rows: list[dict]):
         a = r["approach"].replace("'", "''")
         t = r["tier"].replace("'", "''")
         s = r["scorer"].replace("'", "''")
+        qt = r.get("question_tier", "all").replace("'", "''")
         lat = r.get("latency_ms", 0.0)
         tok = r.get("token_count", 0)
         cost = r.get("estimated_cost_usd", 0.0)
-        values.append(f"('{a}', '{t}', '{s}', {r['score']}, '{r['run_id']}', {lat}, {tok}, {cost})")
+        values.append(
+            f"('{a}', '{t}', '{s}', {r['score']}, '{r['run_id']}', {lat}, {tok}, {cost}, '{qt}', CURRENT_TIMESTAMP())"
+        )
     sql = (
         f"INSERT INTO {BENCHMARK_TABLE} "
-        "(approach, tier, scorer, score, run_id, latency_ms, token_count, estimated_cost_usd) "
+        "(approach, tier, scorer, score, run_id, latency_ms, token_count, estimated_cost_usd, question_tier, created_at) "
         f"VALUES {', '.join(values)}"
     )
     spark.sql(sql)
@@ -427,12 +574,14 @@ except ImportError:
     APPROACHES = {
         f"{a[1]}_{a[2]}": _Approach(name=a[0], short_id=a[1], category=a[3], endpoint_name=a[4])
         for a in [
-            ("R-01: Prompt Stuffing",     "R01", "prompt_stuffing",     "retrieval", "agentbench-r01-prompt-stuffing"),
-            ("R-02: Simple RAG",          "R02", "simple_rag",          "retrieval", "agentbench-r02-simple-rag"),
-            ("R-03: Genie Tool",          "R03", "genie_tool",          "retrieval", "agentbench-r03-genie-tool"),
-            ("A-01: ReAct Agent",         "A01", "react_agent",         "agent",     "agentbench-a01-react-agent"),
-            ("A-02: LangGraph Multi-Step", "A02", "langgraph_agent",    "agent",     "agentbench-a02-langgraph-agent"),
-            ("A-04: Simple Router",       "A04", "simple_router",       "agent",     "agentbench-a04-simple-router"),
+            ("R-01: Prompt Stuffing",      "R01", "prompt_stuffing",        "retrieval", "agentbench-r01-prompt-stuffing"),
+            ("R-02: Simple RAG",           "R02", "simple_rag",             "retrieval", "agentbench-r02-simple-rag"),
+            ("R-03: Genie Tool",           "R03", "genie_tool",             "retrieval", "agentbench-r03-genie-tool"),
+            ("A-01: ReAct Agent",          "A01", "react_agent",            "agent",     "agentbench-a01-react-agent"),
+            ("A-02: LangGraph Multi-Step", "A02", "langgraph_agent",        "agent",     "agentbench-a02-langgraph-agent"),
+            ("A-03: DSPy Optimized",       "A03", "dspy_agent",             "agent",     "agentbench-a03-dspy-agent"),
+            ("A-04: Simple Router",        "A04", "simple_router",          "agent",     "agentbench-a04-simple-router"),
+            ("A-06: Planner-Executor",     "A06", "planner_executor",       "agent",     "agentbench-a06-planner-executor"),
         ]
     }
     print("WARNING: Could not import backend.models.approach; using inline fallback (deployed approaches only).")
@@ -462,14 +611,43 @@ for r in eval_rows:
         {
             "request_id": str(uuid.uuid4()),
             "inputs": {"question": r["question"]},
-            "expectations": {"expected_response": gold},
+            "expectations": {
+                "expected_response": gold,
+                **({"ground_truth_sql": r["ground_truth_sql"]} if r.get("ground_truth_sql") else {}),
+            },
         }
     )
 
 if max_questions > 0 and len(eval_data) > max_questions:
-    eval_data = eval_data[:max_questions]
-    eval_rows = eval_rows[:max_questions]
-    print(f"Truncated eval dataset to {max_questions} questions (mode={benchmark_mode})")
+    by_tier = {}
+    for idx, row in enumerate(eval_rows):
+        tier = row.get("tier", "unknown")
+        by_tier.setdefault(tier, []).append(idx)
+    # Bias toward tiers with ground_truth_sql (L1, L2) for factual accuracy coverage.
+    # Give SQL-bearing tiers 3x weight, others 1x, then allocate proportionally.
+    has_sql = {}
+    for tier, idxs in by_tier.items():
+        has_sql[tier] = any(eval_rows[i].get("ground_truth_sql") for i in idxs)
+    weights = {t: (3 if has_sql.get(t) else 1) for t in by_tier}
+    total_weight = sum(weights.values())
+    tier_alloc = {}
+    remaining = max_questions
+    for t in sorted(by_tier):
+        alloc = max(1, round(max_questions * weights[t] / total_weight))
+        tier_alloc[t] = min(alloc, len(by_tier[t]), remaining)
+        remaining -= tier_alloc[t]
+    sampled_idxs = []
+    for tier in sorted(by_tier):
+        sampled_idxs.extend(by_tier[tier][:tier_alloc[tier]])
+    sampled_idxs = sampled_idxs[:max_questions]
+    eval_rows = [eval_rows[i] for i in sampled_idxs]
+    eval_data = [eval_data[i] for i in sampled_idxs]
+    tier_counts = {}
+    for row in eval_rows:
+        t = row.get("tier", "unknown")
+        tier_counts[t] = tier_counts.get(t, 0) + 1
+    sql_count = sum(1 for r in eval_rows if r.get("ground_truth_sql"))
+    print(f"Stratified sample: {max_questions} questions across {len(by_tier)} tiers: {tier_counts} ({sql_count} with ground_truth_sql)")
 
 dataset_hash = hashlib.md5(str(sorted([r["inputs"]["question"] for r in eval_data])).encode()).hexdigest()[:12]
 
@@ -559,6 +737,7 @@ with _parent:
                 "approach": approach.short_id, "tier": "all",
                 "scorer": "error", "score": 0.0, "run_id": parent_run_id,
                 "latency_ms": 0.0, "token_count": 0, "estimated_cost_usd": 0.0,
+                "question_tier": "all",
             })
 
     if benchmark_failures:

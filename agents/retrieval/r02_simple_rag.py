@@ -32,12 +32,19 @@ def _vs_search(query: str, k: int = TOP_K) -> list[dict]:
 
 def invoke(question: str) -> dict:
     """Run simple RAG and return answer + retrieved chunks."""
+    from agents.shared import query_table_metadata
+
     rows = _vs_search(question, k=TOP_K)
     chunks = [
         f"[{r.get('trial_id', '?')}] ({r.get('amendment_type', '?')}): {r.get('rationale_text', '')}"
         for r in rows
     ]
-    context = "\n\n---\n\n".join(chunks)
+    metadata_ctx = query_table_metadata(question, k=3)
+    context_parts = []
+    if metadata_ctx:
+        context_parts.append(f"=== Data Dictionary ===\n{metadata_ctx}")
+    context_parts.append(f"=== Retrieved Documents ===\n" + "\n\n---\n\n".join(chunks))
+    context = "\n\n".join(context_parts)
     user_msg = f"Context:\n{context}\n\nQuestion:\n{question}"
     llm = ChatDatabricks(endpoint=LLM_ENDPOINT, temperature=0, max_tokens=2048)
     resp = llm.invoke([SystemMessage(content=SYSTEM_PROMPT), HumanMessage(content=user_msg)])

@@ -187,6 +187,23 @@ resources:
               schema: ${var.schema}
               mode: ${var.benchmark_mode}
               approaches: ${var.benchmark_approaches}
+              max_questions: ${var.benchmark_max_questions}
+              sql_warehouse_id: ${var.sql_warehouse_id}
+          environment_key: default
+
+    agentbench_analyze:
+      name: "[${bundle.target}] AgentBench - E03 Analyze Results"
+      environments:
+        - environment_key: default
+          spec:
+            client: "1"
+      tasks:
+        - task_key: analyze_results
+          notebook_task:
+            notebook_path: ../notebooks/evals/E03_analyze_results.py
+            base_parameters:
+              catalog: ${var.catalog}
+              schema: ${var.schema}
           environment_key: default
 
     agentbench_quick_test:

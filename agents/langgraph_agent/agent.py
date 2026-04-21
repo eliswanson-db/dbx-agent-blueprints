@@ -17,32 +17,51 @@ CATALOG = os.getenv("CATALOG", "eswanson_demo")
 SCHEMA = os.getenv("SCHEMA", "clinical_trials")
 VS_INDEX = f"{CATALOG}.{SCHEMA}.vs_protocols_dense"
 
-llm = ChatDatabricks(endpoint=LLM_ENDPOINT, temperature=0, max_tokens=2048)
+_base_llm = ChatDatabricks(endpoint=LLM_ENDPOINT, temperature=0, max_tokens=2048)
+_token_accumulator = [0]
+
+
+class _TokenTrackingLLM:
+    """Wraps ChatDatabricks to accumulate token usage across calls."""
+    def __init__(self, base):
+        self._base = base
+
+    def invoke(self, *args, **kwargs):
+        resp = self._base.invoke(*args, **kwargs)
+        meta = getattr(resp, "response_metadata", {}) or {}
+        usage = meta.get("token_usage") or meta.get("usage") or {}
+        _token_accumulator[0] += int(usage.get("total_tokens") or usage.get("total_token_count") or 0)
+        return resp
+
+    def __getattr__(self, name):
+        return getattr(self._base, name)
+
+
+llm = _TokenTrackingLLM(_base_llm)
 
 
 def teaching_guidance_skill(question: str) -> str:
-    """Deterministic domain skill: maps question cues to table/column hints (no LLM).
+    """Retrieve relevant table/column metadata from vector index for domain guidance."""
+    from agents.shared import query_table_metadata
 
-    Runs before retrieval/SQL so the synthesizer can combine guidance with grounded results.
-    """
+    metadata = query_table_metadata(question, k=4)
+    if metadata:
+        return f"Data dictionary context:\n{metadata}"
     q = question.lower()
     hints: list[str] = []
     if re.search(r"\badverse|ae\b|safety", q):
-        hints.append("Adverse events: prefer `adverse_events` joined to `trials` / `patients` on trial and subject keys.")
+        hints.append("Adverse events: `adverse_events` joined to `trials`/`patients` on trial and subject keys.")
     if re.search(r"\blab\b|creatinine|glucose|cbc", q):
-        hints.append("Labs: use `lab_results` with measure/time filters; watch units across sites.")
+        hints.append("Labs: `lab_results` with measure/time filters.")
     if re.search(r"\bpatient|enrollment|cohort|demographic", q):
-        hints.append("Patients: `patients` links to `trials`; check enrollment status columns.")
+        hints.append("Patients: `patients` links to `trials`.")
     if re.search(r"\bprotocol|amendment|inclusion|exclusion", q):
-        hints.append("Narrative protocol: vector index `vs_protocols_dense` and `protocol_amendments` for structured deltas.")
+        hints.append("Narrative: vector index `vs_protocols_dense` and `protocol_amendments`.")
     if re.search(r"\bsite|country|region", q):
-        hints.append("Site metrics: `site_performance` for operational KPIs by geography.")
+        hints.append("Site metrics: `site_performance` for operational KPIs.")
     if not hints:
-        hints.append(
-            "General: core facts live in `trials`, `patients`, `adverse_events`, `lab_results`, "
-            "`site_performance`, `protocol_amendments`; join on published keys."
-        )
-    return "Teaching guidance (deterministic):\n- " + "\n- ".join(hints)
+        hints.append("Tables: trials, patients, adverse_events, lab_results, site_performance, protocol_amendments.")
+    return "Guidance:\n- " + "\n- ".join(hints)
 
 
 class AgentState(TypedDict):
@@ -75,14 +94,20 @@ def query_parser(state: AgentState) -> dict:
 
 
 def sql_executor(state: AgentState) -> dict:
+    from agents.shared import execute_sql
+
+    guidance = state.get("guidance", "")
     prompt = (
         f"Write a read-only SELECT query for: {state['question']}\n"
         f"Tables: {CATALOG}.{SCHEMA}.trials, .patients, .adverse_events, .lab_results, .site_performance, .protocol_amendments\n"
-        f"SQL (only):"
+        f"{guidance}\n"
+        f"Return ONLY the SQL statement, no explanation:"
     )
     resp = llm.invoke(prompt)
     sql = resp.content.strip().strip("```").strip("sql\n").strip()
-    return {"sql_result": sql, "tool_calls": state.get("tool_calls", []) + [{"function": "sql_executor", "query": sql}]}
+    _rows, formatted = execute_sql(sql)
+    result_text = f"SQL: {sql}\nResult:\n{formatted}"
+    return {"sql_result": result_text, "tool_calls": state.get("tool_calls", []) + [{"function": "sql_executor", "query": sql}]}
 
 
 def rag_retriever(state: AgentState) -> dict:
@@ -152,6 +177,7 @@ agent = graph.compile()
 
 
 def invoke(question: str) -> dict:
+    _token_accumulator[0] = 0
     result = agent.invoke(
         {
             "question": question,
@@ -160,6 +186,11 @@ def invoke(question: str) -> dict:
             "iteration_count": 0,
         }
     )
+    token_count = _token_accumulator[0]
+    if token_count == 0:
+        total_text = len(question) + len(result.get("synthesis") or "") + len(result.get("sql_result") or "")
+        total_text += sum(len(c) for c in (result.get("rag_chunks") or []))
+        token_count = total_text // 4
     return {
         "answer": result.get("synthesis", ""),
         "guidance": result.get("guidance"),
@@ -167,4 +198,5 @@ def invoke(question: str) -> dict:
         "tool_calls": result.get("tool_calls", []),
         "rag_chunks": result.get("rag_chunks"),
         "sql_result": result.get("sql_result"),
+        "token_count": token_count,
     }

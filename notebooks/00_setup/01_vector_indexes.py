@@ -423,11 +423,68 @@ ensure_delta_sync_index(
 # COMMAND ----------
 
 # MAGIC %md
+# MAGIC ## Table Metadata Index (Data Dictionary for agents)
+
+# COMMAND ----------
+
+from pyspark.sql.types import StructType, StructField, IntegerType, StringType
+
+metadata_docs = [
+    (1, "table_overview", "TABLE: trials (5,000 rows). One row per clinical trial. Contains trial_id (primary key), phase (Phase I/II/III/IV), indication (AML, Breast Cancer, CRC, DLBCL, GBM, Melanoma, NSCLC), sponsor, status (Recruiting, Active Not Recruiting, Completed, Terminated, Withdrawn), primary_endpoint, start_year, enrollment_target, prior_therapy_required, has_biomarker_stratification."),
+    (2, "table_overview", "TABLE: patients (50,000 rows). One row per patient enrollment. Contains patient_id (PK), trial_id (FK to trials), arm (Treatment A, Treatment B, Control), age, sex (M/F), ecog_score (0-5), prior_lines_of_therapy, enrollment_date, discontinuation_reason, overall_survival_days, progression_free_survival_days."),
+    (3, "table_overview", "TABLE: adverse_events (300,000 rows). One row per adverse event. Contains patient_id, ae_id, ae_term, soc, grade (1-5; 1=mild, 5=fatal), relatedness (Related, Possibly Related, Not Related), onset_day, resolution_day, action_taken, trial_id (FK), led_to_discontinuation."),
+    (4, "table_overview", "TABLE: lab_results (500,000 rows). One row per lab measurement. Contains lab_id, patient_id, visit_day, test_name, value, unit, reference_range_low, reference_range_high, flag (H/L/N)."),
+    (5, "table_overview", "TABLE: protocol_amendments (2,000 rows). One row per amendment. Contains trial_id (FK), amendment_id, amendment_date, amendment_type, version_number, rationale_text."),
+    (6, "table_overview", "TABLE: site_performance (15,000 rows). One row per site-trial. Contains site_id, trial_id (FK), country, screen_failure_rate, enrollment_rate, data_query_rate, protocol_deviation_count."),
+    (10, "relationships", "RELATIONSHIPS: trial_id is the central join key. patients->trials on trial_id. adverse_events->trials on trial_id, ->patients on patient_id. lab_results->patients on patient_id (get trial via patients). protocol_amendments->trials on trial_id. site_performance->trials on trial_id."),
+    (11, "relationships", "CARDINALITY: ~10 patients/trial, ~6 AEs/patient, ~10 labs/patient, ~0.4 amendments/trial, ~3 sites/trial."),
+    (20, "value_domains", "INDICATIONS: AML (598), Breast Cancer (998), CRC (904), DLBCL (727), GBM (272), Melanoma (475), NSCLC (1,026). All oncology."),
+    (21, "value_domains", "PHASES: Phase I (492), Phase II (1,498), Phase III (2,263), Phase IV (747). STATUS: Recruiting (1,026), Active Not Recruiting (1,218), Completed (2,009), Terminated (580), Withdrawn (167)."),
+    (22, "value_domains", "ARMS: Treatment A (17,495), Treatment B (17,633), Control (14,872). AE GRADES: 1=mild (89,992), 2=moderate (90,328), 3=severe (74,557), 4=life-threatening (36,085), 5=fatal (9,038). Grade 3+ is clinically significant."),
+    (23, "value_domains", "AE RELATEDNESS: Related (89,992), Possibly Related (120,019), Not Related (89,989). AMENDMENT TYPES: Dose Modification (406), Statistical Plan (404), Safety Update (402), Endpoint Change (382), Administrative (213), Eligibility Criteria (193)."),
+    (30, "query_patterns", "COUNTING TRIALS: SELECT indication, COUNT(*) FROM trials GROUP BY indication. Filter Phase III NSCLC: WHERE phase='Phase III' AND indication='NSCLC'."),
+    (31, "query_patterns", "SURVIVAL: SELECT arm, AVG(overall_survival_days), AVG(progression_free_survival_days) FROM patients WHERE trial_id='X' GROUP BY arm. Join trials for indication/phase filters."),
+    (32, "query_patterns", "SAFETY: SELECT grade, COUNT(*) FROM adverse_events WHERE trial_id='X' GROUP BY grade. Grade 3+: WHERE grade >= 3. Related only: WHERE relatedness IN ('Related','Possibly Related')."),
+    (33, "query_patterns", "SITES: SELECT site_id, country, enrollment_rate FROM site_performance WHERE trial_id='X' ORDER BY enrollment_rate DESC. Screen failure > 0.3 indicates issues."),
+    (34, "query_patterns", "CROSS-TABLE: AE rates per arm: SELECT p.arm, COUNT(ae.ae_id) FROM patients p LEFT JOIN adverse_events ae ON p.patient_id=ae.patient_id AND p.trial_id=ae.trial_id WHERE p.trial_id='X' GROUP BY p.arm."),
+    (40, "column_semantics", "ECOG SCORE: 0=Fully active, 1=Restricted strenuous, 2=Ambulatory self-care, 3=Limited self-care, 4=Completely disabled, 5=Dead. Most trials require 0-2."),
+    (41, "column_semantics", "OVERALL SURVIVAL (days): Time enrollment to death/last follow-up. Gold standard oncology endpoint. PFS (days): Time to progression or death. Always <= OS."),
+    (42, "column_semantics", "SCREEN FAILURE RATE: fraction screened who fail (0-1), >0.3 concerning. ENROLLMENT RATE: patients/month. DATA QUERY RATE: queries/patient (data quality). PROTOCOL DEVIATION COUNT: deviations at site."),
+]
+
+schema = StructType([
+    StructField("doc_id", IntegerType()),
+    StructField("doc_type", StringType()),
+    StructField("doc_text", StringType()),
+])
+metadata_df = spark.createDataFrame(metadata_docs, schema=schema)
+metadata_df.write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(fq("table_metadata_docs"))
+_enable_cdf_for_vs_source("table_metadata_docs")
+print(f"Created {fq('table_metadata_docs')} with {metadata_df.count()} docs")
+
+# COMMAND ----------
+
+INDEX_TABLE_META = fq("vs_table_metadata")
+ensure_delta_sync_index(
+    vsc,
+    vs_endpoint,
+    INDEX_TABLE_META,
+    source_table_name=fq("table_metadata_docs"),
+    primary_key="doc_id",
+    embedding_source_column="doc_text",
+    embedding_model_endpoint_name="databricks-bge-large-en",
+    pipeline_type="TRIGGERED",
+    columns_to_sync=["doc_id", "doc_type", "doc_text"],
+)
+
+# COMMAND ----------
+
+# MAGIC %md
 # MAGIC ## Verification
 
 # COMMAND ----------
 
-for idx_name in [INDEX_DENSE, INDEX_HYBRID, INDEX_FINE, INDEX_META]:
+for idx_name in [INDEX_DENSE, INDEX_HYBRID, INDEX_FINE, INDEX_META, INDEX_TABLE_META]:
     try:
         info = vsc.get_index(vs_endpoint, idx_name)
         desc = info.describe() if hasattr(info, "describe") else {}

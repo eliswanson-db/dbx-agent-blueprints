@@ -15,7 +15,7 @@
 
 # COMMAND ----------
 
-dbutils.widgets.text("catalog", "agentbench", "Catalog")
+dbutils.widgets.text("catalog", "eswanson_demo", "Catalog")
 dbutils.widgets.text("schema", "clinical_trials", "Schema")
 
 catalog = dbutils.widgets.get("catalog")
@@ -130,7 +130,7 @@ def is_pareto_optimal(scores, costs):
     return optimal
 
 
-_synth = ["error", "latency_ms_mean", "token_count_mean", "estimated_cost_usd_mean"]
+_synth = ["error", "latency_ms_mean", "token_count_mean", "estimated_cost_usd_mean", "quality_per_1k_tokens"]
 scorer_rows = df[~df["scorer"].isin(_synth)]
 latency_rows = df[df["scorer"] == "latency_ms_mean"]
 token_rows = df[df["scorer"] == "token_count_mean"]
@@ -224,6 +224,59 @@ if not tier_correctness.empty:
     plt.close(fig)
 else:
     print("No per-tier correctness data found. Per-tier results require the updated E-02 pipeline.")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### Chart 5: Quality efficiency (correctness per 1K tokens)
+
+# COMMAND ----------
+
+eff_rows = df[df["scorer"] == "quality_per_1k_tokens"]
+if not eff_rows.empty:
+    eff_by_approach = eff_rows.groupby("approach")["score"].mean().sort_values(ascending=True)
+    fig, ax = plt.subplots(figsize=(10, 6))
+    eff_by_approach.plot(kind="barh", ax=ax)
+    ax.set_xlabel("Correctness per 1K Tokens (higher = more efficient)")
+    ax.set_title("AgentBench: Quality Efficiency by Approach")
+    for i, v in enumerate(eff_by_approach.values):
+        ax.text(v + 0.01, i, f"{v:.3f}", va="center", fontsize=9)
+    plt.tight_layout()
+    display(fig)
+    plt.close(fig)
+else:
+    print("No quality_per_1k_tokens data. Run E-02 with token counting enabled.")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### Chart 6: Factual accuracy vs Correctness
+
+# COMMAND ----------
+
+factual_rows = df[df["scorer"].str.contains("factual_accuracy", case=False, na=False) & (df["tier"] == "all")]
+if not factual_rows.empty:
+    factual_by_approach = factual_rows.groupby("approach")["score"].mean()
+    compare_df = pd.DataFrame({
+        "correctness": correctness_by_approach,
+        "factual_accuracy": factual_by_approach,
+    }).dropna()
+    if len(compare_df) > 1:
+        fig, ax = plt.subplots(figsize=(10, 8))
+        for idx, row in compare_df.iterrows():
+            ax.scatter(row["correctness"], row["factual_accuracy"], s=100, zorder=3)
+            ax.annotate(idx, (row["correctness"], row["factual_accuracy"]),
+                        textcoords="offset points", xytext=(5, 5), fontsize=9)
+        ax.plot([0, 1], [0, 1], "k--", alpha=0.3, label="y=x (perfect calibration)")
+        ax.set_xlabel("Correctness (LLM judge, structural)")
+        ax.set_ylabel("Factual Accuracy (ground truth SQL verified)")
+        ax.set_title("Correctness vs Factual Accuracy: Detecting Judge Leniency")
+        ax.legend()
+        plt.tight_layout()
+        display(fig)
+        plt.close(fig)
+else:
+    print("No factual_accuracy scorer data yet. Run E-02 with the factual_accuracy scorer enabled.")
 
 # COMMAND ----------
 

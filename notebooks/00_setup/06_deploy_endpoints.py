@@ -11,14 +11,14 @@
 
 # COMMAND ----------
 
-# MAGIC %pip install -U -qqqq mlflow databricks-sdk databricks-agents databricks-langchain databricks-vectorsearch langchain-core langgraph
+# MAGIC %pip install -U -qqqq mlflow databricks-sdk databricks-agents databricks-langchain databricks-vectorsearch langchain-core langgraph dspy-ai
 # MAGIC dbutils.library.restartPython()
 
 # COMMAND ----------
 
 dbutils.widgets.text("catalog", "eswanson_demo", "Catalog")
 dbutils.widgets.text("schema", "clinical_trials", "Schema")
-dbutils.widgets.text("approaches", "R01,R02,R03,A01,A02,A04", "Comma-separated short_ids (R01, A02, ...)")
+dbutils.widgets.text("approaches", "R01,R02,R03,A01,A02,A03,A04,A06", "Comma-separated short_ids (R01, A02, ...)")
 dbutils.widgets.text("sql_warehouse_id", "", "SQL Warehouse ID")
 dbutils.widgets.text("genie_space_id", "", "Genie Space ID (for R03/R04/R09)")
 
@@ -115,15 +115,20 @@ class ApproachChatAgent(ChatAgent):
                 question = m.content or ""
                 break
 
+        token_count = 0
         if self._invoke is None:
             answer = "(module not loaded -- check load_context logs)"
         else:
             try:
                 result = self._invoke(question)
                 answer = result.get("answer", str(result))
+                token_count = int(result.get("token_count", 0) or 0)
             except Exception as e:
                 print(f"[deploy] predict failed for {self._module_path}: {e}")
                 answer = f"(predict error: {e})"
+
+        if token_count > 0:
+            answer = f"{answer}\n\n[agentbench_tokens:{token_count}]"
 
         return ChatAgentResponse(
             messages=[ChatAgentMessage(
@@ -152,6 +157,7 @@ from mlflow.models.resources import (
 
 LLM_ENDPOINT = "databricks-claude-sonnet-4-6"
 VS_INDEX = f"{catalog}.{schema}.vs_protocols_dense"
+VS_METADATA_INDEX = f"{catalog}.{schema}.vs_table_metadata"
 UC_FUNCTIONS = [
     f"{catalog}.{schema}.get_ae_summary",
     f"{catalog}.{schema}.get_enrollment_funnel",
@@ -172,6 +178,7 @@ TABLES = [
 ALL_RESOURCES = [
     DatabricksServingEndpoint(endpoint_name=LLM_ENDPOINT),
     DatabricksVectorSearchIndex(index_name=VS_INDEX),
+    DatabricksVectorSearchIndex(index_name=VS_METADATA_INDEX),
 ] + ([DatabricksSQLWarehouse(warehouse_id=sql_warehouse_id)] if sql_warehouse_id else []
 ) + ([DatabricksGenieSpace(genie_space_id=genie_space_id)] if genie_space_id else []
 ) + [DatabricksFunction(function_name=fn) for fn in UC_FUNCTIONS
@@ -227,6 +234,9 @@ print(f"\nRegistered {len(registered)} models.")
 # COMMAND ----------
 
 from databricks import agents
+from databricks.sdk import WorkspaceClient
+
+w = WorkspaceClient()
 
 env_vars = {
     "CATALOG": catalog,
@@ -235,6 +245,18 @@ env_vars = {
     "LLM_ENDPOINT": LLM_ENDPOINT,
     "GENIE_SPACE_ID": genie_space_id,
 }
+
+# Clean up stale endpoints so agents.deploy() creates fresh single-entity endpoints
+for approach_id, info in registered.items():
+    endpoint_name = info["endpoint_name"]
+    try:
+        existing = w.serving_endpoints.get(endpoint_name)
+        entity_count = len(existing.config.served_entities or [])
+        if entity_count > 1:
+            print(f"Deleting stale endpoint {endpoint_name} ({entity_count} entities)")
+            w.serving_endpoints.delete(endpoint_name)
+    except Exception:
+        pass
 
 for approach_id, info in registered.items():
     endpoint_name = info["endpoint_name"]

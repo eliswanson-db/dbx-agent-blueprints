@@ -66,13 +66,17 @@ def retrieve_node(state: HybridState) -> dict:
 
 
 def sql_node(state: HybridState) -> dict:
+    from agents.shared import execute_sql
+
     prompt = (
         f"Write a read-only SQL query for: {state['question']}\n"
         f"Tables: {CATALOG}.{SCHEMA}.(trials, patients, adverse_events, lab_results, site_performance, protocol_amendments)\n"
-        f"SQL only:"
+        f"Return ONLY the SQL statement, no explanation:"
     )
     resp = llm.invoke(prompt)
-    return {"sql_context": resp.content.strip()}
+    sql = resp.content.strip().strip("```").strip("sql\n").strip()
+    _rows, formatted = execute_sql(sql)
+    return {"sql_context": f"SQL: {sql}\nResult:\n{formatted}"}
 
 
 def synthesize_node(state: HybridState) -> dict:
